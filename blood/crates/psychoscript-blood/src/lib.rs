@@ -2393,8 +2393,8 @@ fn parse_borrowed_value<'a>(
             loop {
                 cur.skip_ws();
                 let key = parse_borrowed_str(cur)?;
-                // Let the general reader handle the typed-array marker object.
-                if key == "$typed" || key == "typed" {
+                // Let the general reader handle typed-array and labeled-value marker objects.
+                if key == "$typed" || key == "typed" || key == "__ps_labeled" {
                     return None;
                 }
                 cur.skip_ws();
