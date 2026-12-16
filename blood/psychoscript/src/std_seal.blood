@@ -1427,11 +1427,7 @@ fn seal_apply_near(
     let raw_ranges: Vec<ByteRange> = []
     let scan_pos: u64 = 0u64
     while scan_pos <= data.len {
-        let caps_opt: Option<Vec<Option<regex.Span>>> = try {
-            m.try_captures_at(text, scan_pos)?
-        } catch {
-            regex.MatchLimitExceeded { .. } => .None
-        }
+        let caps_opt: Option<Vec<Option<regex.Span>>> = m.captures_at(text, scan_pos)
         let caps: Vec<Option<regex.Span>> = match caps_opt {
             .Some(v) => v
             .None => { break }

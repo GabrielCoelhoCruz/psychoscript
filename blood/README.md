@@ -7,6 +7,7 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the full design and C11 ABI speci
 ## Prerequisites
 
 - **Blood compiler**: `blood 0.0.2` (Wave-2 self-hosted) in `PATH` with its standard library store.
+- **Blood sources**: a sibling `blood-private` checkout (or set `BLOOD_REPO`) containing the commit pinned in [psychoscript/deps.sh](psychoscript/deps.sh). Otherwise Git needs read access to fetch it at build time. The script replaces the ignored `pkg/regex` directory with the unmodified package. No checkout is needed at runtime.
 - **C11 compiler** (for the C smoke test): `cc` / `clang` / `gcc` with POSIX threads.
 - **Rust toolchain** (optional, for the FFI embedder): Rust `1.99.1` (`cargo`).
 
@@ -37,6 +38,7 @@ Pass `--smoke` to also compile and run the standalone C11 smoke test (`examples/
 From `blood/`:
 
 ```sh
+BLOOD_REPO=${BLOOD_REPO:-../../blood-private} ./psychoscript/deps.sh
 blood load .
 blood check
 blood test psychoscript

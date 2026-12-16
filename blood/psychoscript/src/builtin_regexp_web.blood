@@ -870,9 +870,14 @@ fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Op
     let matcher: Option<regex.PcreMatcher> = bi_re_compile(mut vm, pat_id, flags)
     if matcher is .None { return .None }
     let m: regex.PcreMatcher = if matcher is .Some(v) { v } else { return .None }
-    let found: Option<Vec<Option<regex.Span>>> = m.try_captures_at(hay, start_byte)?
-    if found is .None { return .None }
-    let caps: Vec<Option<regex.Span>> = if found is .Some(v) { v } else { return .None }
+    let caps: Vec<Option<regex.Span>> = match m.captures_at(hay, start_byte) {
+        .Some(v) => v,
+        .None => {
+            // captures_at folds budget exhaustion into a miss. Recover the error for JS.
+            let _ = m.try_find_at(hay, start_byte)?
+            return .None
+        },
+    }
     if caps.len() == 0u64 { return .None }
     let first: regex.Span = match caps[0] {
         .Some(sp) => sp,

@@ -158,8 +158,8 @@ test "hostile: catastrophic RegExp, malformed JSON seal, 65 paths, 129 steps, ov
         lim.max_steps = 100_000u64
 
         // Catastrophic backtracking RegExp bounded by pkg/regex step limit — must NOT hang or trap!
-        let o1: OutcomeData = thost_run(lim, "return /^(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa!');")
-        let _ = o1.ok
+        let o1: OutcomeData = thost_run(lim, "try { /^(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa!'); } catch (e) { if (e.name === 'RangeError' && e.message === 'Regular expression match limit exceeded.') return true; } throw Error('expected regex budget error');")
+        assert o1.ok
 
         // Seal::Paths rejects control byte inside JSON string without leaking parse offset
         let st: SecretStore = secret_store_blank()
