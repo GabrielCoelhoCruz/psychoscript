@@ -444,7 +444,13 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
           const existing = unloadedByKey.get(key)
           if (existing !== undefined) {
             if (existing.defined) {
-              if (existing.cell.names.length !== names.length || existing.cell.names.some((n, i) => n !== names[i])) {
+              const known = existing.cell.refs
+              if (
+                existing.cell.names.length !== names.length ||
+                existing.cell.names.some((n, i) => n !== names[i]) ||
+                (known === undefined) !== (refs === undefined) ||
+                (known !== undefined && (known.size !== refs!.size || [...known].some((r) => !refs!.has(r))))
+              ) {
                 invalid("conflicting unloaded cell metadata.")
               }
               return existing.cell
