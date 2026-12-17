@@ -949,6 +949,8 @@ export const captureIsland = (
     readonly orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>
     readonly sources: ReadonlyMap<string, SavedCellSource>
     readonly index?: IslandIndex
+    /** Collects the session bindings the island refers to by name. */
+    readonly refs?: Set<string>
   },
 ): Uint8Array | undefined => {
   if (vm.intrinsics.size === 0) vm.initIntrinsics()
@@ -978,7 +980,10 @@ export const captureIsland = (
       if (value instanceof UnloadedCell) invalid("unexpected unloaded cell inside a loaded island.")
       if (typeof value === "symbol" || value instanceof Obj) return undefined
       const bindingName = cellToName.get(value)
-      if (bindingName !== undefined) return ["session.cell", bindingName]
+      if (bindingName !== undefined) {
+        options.refs?.add(bindingName)
+        return ["session.cell", bindingName]
+      }
       const orphan = orphanToKey.get(value)
       if (orphan !== undefined) return ["session.orphan", orphan[0], orphan[1]]
       const internal = internals.get(value)

@@ -956,6 +956,24 @@ test("zero-capture functions unload as separate islands without pinning each oth
   expect(await evalOk(session, "f1() + f2() + hot()")).toBe(6)
 })
 
+test("an unloaded closure keeps the binding it closed over when that name is redeclared", async () => {
+  for (const unload of [["f"], undefined]) {
+    const { store } = makeMemoryStore(0)
+    const runtime = Runtime.make()
+    let session = runtime.experimental.session({ store })
+    await evalOk(session, "let a = 1")
+    await evalOk(session, "const f = () => ++a")
+    await session.unload(unload)
+    await evalOk(session, "let a = 10")
+    expect(await evalOk(session, "[f(), a]")).toEqual([2, 10])
+    // A group restored from a snapshot is loaded before a redeclaration too.
+    await session.unload(unload)
+    session = runtime.experimental.restore(toBytes(session.save()), { store })
+    await evalOk(session, "const a = 20")
+    expect(await evalOk(session, "[f(), a]")).toEqual([3, 20])
+  }
+})
+
 test("corrupted store blob rejects with SnapshotError instead of leaking into guest try/catch", async () => {
   const store: Runtime.SessionStore = {
     put: () => "bad-key",
