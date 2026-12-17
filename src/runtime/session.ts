@@ -575,20 +575,20 @@ export class CellSession<R = never> {
         const existing = this.bindingsMap.get(name)
         if (existing !== undefined && !(isHoistedKind(existing.kind) && isHoistedKind(kind))) replaced.add(name)
       }
-      const unloaded =
-        replaced.size === 0
-          ? []
-          : [
-              ...new Set(
-                [...this.bindingsMap].flatMap(([name, binding]) => {
-                  const v = binding.cell.v
-                  if (!(v instanceof UnloadedCell)) return []
-                  if (replaced.has(name) || v.refs === undefined || [...replaced].some((r) => v.refs!.has(r))) return [v]
-                  return []
-                }),
-              ),
-            ]
-      if (unloaded.length > 0) return { unloaded, currentCell: id.counter }
+      const unloaded = new Set<UnloadedCell>()
+      if (replaced.size > 0) {
+        const checked = new Set<UnloadedCell>()
+        for (const [name, binding] of this.bindingsMap) {
+          const v = binding.cell.v
+          if (!(v instanceof UnloadedCell)) continue
+          if (replaced.has(name)) unloaded.add(v)
+          if (checked.has(v)) continue
+          checked.add(v)
+          if (v.refs === undefined) unloaded.add(v)
+          else for (const name of replaced) if (v.refs.has(name)) unloaded.add(v)
+        }
+      }
+      if (unloaded.size > 0) return { unloaded: [...unloaded], currentCell: id.counter }
       const textHash = hash(code)
       // The last check before the cell changes any binding or starts: after every expensive step of preparing it.
       stop?.()

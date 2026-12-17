@@ -23,7 +23,7 @@ export class UnloadedCell {
     readonly names: ReadonlyArray<string>,
     /**
      * The session bindings the group's closures reach by name, which resolve to whatever binding has the name when the
-     * group loads. `undefined` when not known, as for a group restored from a snapshot.
+     * group loads. `undefined` when not known, as for a group from a snapshot written before they were recorded.
      */
     readonly refs?: ReadonlySet<string>,
   ) {}
