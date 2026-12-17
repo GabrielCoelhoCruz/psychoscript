@@ -892,6 +892,7 @@ fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, 
         vm.heap.iters[wp].limit = pair.1.to_u64()
         return val_obj(wrap)
     }
+    if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
     let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_KEYS, SLOT_UNDEF)
     let p: u64 = iter_payload(vm, it)
     if val_is_nullish(obj) { return val_obj(it) }
@@ -1125,7 +1126,9 @@ priv fn iter_step_string(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
     }
     let cp: u32 = if found is .Some(c) { c } else { 0u32 }
     let width: u64 = if cp > 0xffffu32 { 2u64 } else { 1u64 }
-    let text: u32 = str_slice_utf16(mut vm.strs, sid, i, i + width)
+    let text_opt: Option<u32> = vm_str_slice_checked(mut vm, sid, i, i + width)
+    if text_opt is .None { return .None }
+    let text: u32 = if text_opt is .Some(t) { t } else { ATOM_EMPTY }
     let sub: u8 = vm.heap.iters[p].sub_kind
     vm.heap.iters[p].index = i + width
     let out: Slot = iter_yield_item(mut vm, sub, val_num(i.to_f64()), val_str(text))
@@ -1813,13 +1816,23 @@ priv fn iter_ag_pop_front(mut vm: Vm, gi: u64) -> Option<AsyncGenReq> {
 /// when `from_await` is true, or delivering `(req_kind, arg)`), then settles the active request
 /// and pumps any queued follow-up requests.
 priv fn iter_async_gen_run(mut vm: Vm, gen_obj_id: u32, from_await: bool, is_reject: bool, req_kind: u8, arg: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
-    if gen_obj_id.to_u64() >= vm.heap.objs.len() { return }
+    if gen_obj_id.to_u64() >= vm.heap.objs.len() || !vm.heap.objs[gen_obj_id.to_u64()].alive { return }
+    if vm.heap.objs[gen_obj_id.to_u64()].kind != KIND_ASYNC_GENERATOR { return }
     let gi: u64 = vm.heap.objs[gen_obj_id.to_u64()].payload.to_u64()
     if gi >= vm.heap.generators.len() { return }
+    let st_cur: u8 = vm.heap.generators[gi].state
+    if from_await {
+        if st_cur != GEN_SUSPENDED_AWAIT { return }
+    } else {
+        if st_cur != GEN_SUSPENDED_START && st_cur != GEN_SUSPENDED_YIELD { return }
+    }
     let n_locals: u64 = vm.heap.generators[gi].saved.locals.len()
     let n_stack: u64 = vm.heap.generators[gi].saved.stack.len()
     let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
     let pc: u32 = vm.heap.generators[gi].saved.pc
+    if proto_id.to_u64() >= vm.program.protos.len() || pc.to_u64() > vm.program.protos[proto_id.to_u64()].code.len() {
+        return
+    }
     let this_val: Slot = vm.heap.generators[gi].saved.this_val
     let callee_val: Slot = vm.heap.generators[gi].saved.callee_val
     let args_obj: i32 = vm.heap.generators[gi].saved.args_obj
@@ -2143,8 +2156,11 @@ fn iter_gen_enter_inline(mut vm: Vm, iter: Slot, exit_pc: u32, iter_slot: u32) -
     if state == GEN_COMPLETED { return 2u8 }
     // Re-entering a running generator is the slow path's TypeError, never a frame push.
     if state == GEN_EXECUTING { return 0u8 }
+    if state != GEN_SUSPENDED_START && state != GEN_SUSPENDED_YIELD { return 0u8 }
     // An async generator answers promises, which this path does not build.
     if vm.heap.generators[gi].is_async { return 0u8 }
+    let chk_pid: u64 = vm.heap.generators[gi].saved.proto_id.to_u64()
+    if chk_pid >= vm.program.protos.len() || vm.heap.generators[gi].saved.pc.to_u64() > vm.program.protos[chk_pid].code.len() { return 0u8 }
     // A generator suspended inside a `try` keeps its handlers on `SavedFrame.handlers`; those are
     // restored frame-relative only by `iter_gen_step_kind`, so it stays on that path.
     if vm.heap.generators[gi].saved.handlers.len() > 0u64 { return 0u8 }
@@ -2310,10 +2326,17 @@ priv fn iter_gen_step_kind(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot)
         return .Some((v, true))
     }
 
+    let cur_state: u8 = vm.heap.generators[gi].state
+    if cur_state != GEN_SUSPENDED_START && cur_state != GEN_SUSPENDED_YIELD {
+        return .Some((SLOT_UNDEF, true))
+    }
     let n_locals: u64 = vm.heap.generators[gi].saved.locals.len()
     let n_stack: u64 = vm.heap.generators[gi].saved.stack.len()
     let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
     let pc: u32 = vm.heap.generators[gi].saved.pc
+    if proto_id.to_u64() >= vm.program.protos.len() || pc.to_u64() > vm.program.protos[proto_id.to_u64()].code.len() {
+        return .Some((SLOT_UNDEF, true))
+    }
     let this_val: Slot = vm.heap.generators[gi].saved.this_val
     let callee_val: Slot = vm.heap.generators[gi].saved.callee_val
     let args_obj: i32 = vm.heap.generators[gi].saved.args_obj

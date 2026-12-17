@@ -1713,3 +1713,112 @@ fn dax_psychoscript_std_and_cdylib_trap_isolation() {
         }),
     );
 }
+
+#[test]
+fn align010_limits_names_result_limit_and_located_object_string_stops() {
+    use psychoscript_blood::{LimitNames, OBJECT_BYTES, STRING_BYTES};
+
+    assert_eq!(OBJECT_BYTES, 64);
+    assert_eq!(STRING_BYTES, 16);
+
+    // 1. Default max_value_depth is 256
+    let rt_default = Runtime::new();
+    let d256 = rt_default.execute(
+        "let o = 1; for (let i = 0; i < 256; i++) o = { o }; return JSON.stringify(o).length;",
+    );
+    assert_same(&value(&d256), &json!(1537.0));
+    let d257 = rt_default.execute(
+        "let o = 1; for (let i = 0; i < 257; i++) o = { o }; return JSON.stringify(o);",
+    );
+    assert!(error(&d257).message.contains("256"));
+
+    // 2. max_result_bytes + LimitNames + max_output_bytes separation (#383)
+    let rt_res = Runtime::new().limits(Limits {
+        max_result_bytes: Some(10),
+        names: LimitNames {
+            max_result_bytes: Some("app.resultLimit"),
+            ..LimitNames::default()
+        },
+        ..Limits::default()
+    });
+    let diag = error(&rt_res.execute("return '0123456789abcdef';"));
+    assert_eq!(diag.kind, "ResultLimitExceeded");
+    assert_eq!(
+        diag.message,
+        "The result is 18 bytes of JSON, over its limit of 10 bytes; raise app.resultLimit."
+    );
+
+    let rt_sep = Runtime::new().limits(Limits {
+        max_result_bytes: Some(64),
+        max_output_bytes: Some(8),
+        ..Limits::default()
+    });
+    let sep_out = rt_sep.execute("console.log('aaaaaaaaaaaaaaaaaaaa'); return 'twelve_chars';");
+    assert_same(&value(&sep_out), &json!("twelve_chars"));
+    assert!(sep_out.truncated);
+
+    // 3. Session::start skips max_result_bytes (< 4); Session::call enforces it
+    let rt_sess = Runtime::new().limits(Limits {
+        max_result_bytes: Some(2),
+        ..Limits::default()
+    });
+    let (sess, started) = rt_sess.session(
+        "return { ok() { return 1; }, big() { return 'abcdef'; } };",
+    );
+    assert!(started.result.is_ok(), "session start skips max_result_bytes: {:?}", started.result);
+    assert_same(&value(&sess.call("ok", &json!([]))), &json!(1.0));
+    assert_eq!(
+        error(&sess.call("big", &json!([]))).kind,
+        "ResultLimitExceeded"
+    );
+
+    // 4. Located ObjectLimitExceeded & StringLimitExceeded (#379 + #399 + #404)
+    let rt_obj = Runtime::new().limits(Limits {
+        max_objects: Some(1500),
+        names: LimitNames {
+            max_objects: Some("app.maxObjs"),
+            ..LimitNames::default()
+        },
+        ..Limits::default()
+    });
+    let obj_diag = error(&rt_obj.execute(
+        "const keep = [];\nfor (let i = 0; i < 5000; i++) {\n  keep.push({});\n}\nreturn keep.length;",
+    ));
+    assert_eq!(obj_diag.kind, "ObjectLimitExceeded");
+    assert_eq!(obj_diag.location.map(|(l, _)| l), Some(3));
+    assert!(obj_diag.message.contains("raise app.maxObjs."));
+
+    let rt_str = Runtime::new().limits(Limits {
+        max_strings: Some(1500),
+        names: LimitNames {
+            max_strings: Some("app.maxStrs"),
+            ..LimitNames::default()
+        },
+        ..Limits::default()
+    });
+    let str_diag = error(&rt_str.execute(
+        "const o = {};\nfor (let i = 0; i < 5000; i++) {\n  o[i] = 1;\n}\nreturn 1;",
+    ));
+    assert_eq!(str_diag.kind, "StringLimitExceeded");
+    assert_eq!(str_diag.location.map(|(l, _)| l), Some(3));
+    assert!(str_diag.message.contains("raise app.maxStrs."));
+
+    // 5. Unlocated MemoryLimitExceeded with LimitNames.max_heap_bytes
+    let rt_mem = Runtime::new().limits(Limits {
+        max_heap_bytes: Some(16384),
+        names: LimitNames {
+            max_heap_bytes: Some("app.maxHeap"),
+            ..LimitNames::default()
+        },
+        ..Limits::default()
+    });
+    let mem_diag = error(
+        &rt_mem.execute("const a = []; for (let i = 0; i < 50000; i++) a.push({ x: i }); return a.length;"),
+    );
+    assert_eq!(mem_diag.kind, "MemoryLimitExceeded");
+    assert_eq!(mem_diag.location, None);
+    assert_eq!(
+        mem_diag.message,
+        "Execution exceeded its memory limit of 16384 bytes; raise app.maxHeap."
+    );
+}

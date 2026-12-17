@@ -307,6 +307,8 @@ struct Vm {
     labels: LabelState
     /// psychoscript-std host library state (secrets, crypto keys, scopes, config).
     std_state: StdState
+    /// `0u8` for program result JSON (refuses non-Buffer TypedArrays), `1u8` for host-arg wire JSON.
+    json_boundary_mode: u8
     /// Plan mode: clock and random numbers throw catchable errors, local time is UTC.
     plan_mode: bool
     no_clock_msg: str
@@ -454,8 +456,14 @@ fn vm_limits_copy(lim: VmLimits) -> VmLimits {
         timeout_ms: lim.timeout_ms
         has_max_output_bytes: lim.has_max_output_bytes
         max_output_bytes: lim.max_output_bytes
+        has_max_result_bytes: lim.has_max_result_bytes
+        max_result_bytes: lim.max_result_bytes
         has_max_heap_bytes: lim.has_max_heap_bytes
         max_heap_bytes: lim.max_heap_bytes
+        has_max_objects: lim.has_max_objects
+        max_objects: lim.max_objects
+        has_max_strings: lim.has_max_strings
+        max_strings: lim.max_strings
         max_value_depth: lim.max_value_depth
         max_source_bytes: lim.max_source_bytes
         has_slice_ms: lim.has_slice_ms
@@ -463,6 +471,7 @@ fn vm_limits_copy(lim: VmLimits) -> VmLimits {
         has_max_steps: lim.has_max_steps
         max_steps: lim.max_steps
         max_array_length: lim.max_array_length
+        names: diag_limit_names_clone(lim.names)
     }
 }
 
@@ -566,6 +575,7 @@ fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.Clock
         gen_ret_dst: 0xffff_ffffu32
         labels: lbl_state_new()
         std_state: std_state_new()
+        json_boundary_mode: 0u8
         plan_mode: false
         no_clock_msg: ""
         no_random_msg: ""
@@ -1658,6 +1668,11 @@ fn vm_push_closure_frame(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slo
     if rest_slot >= 0i32 {
         let rs: u64 = rest_slot.to_u32().to_u64()
         if rs < nlocals {
+            let rpos: u32 = vm.program.protos[at].rest_pos
+            if !vm_check_obj_limit_at(mut vm, proto_id, rpos) {
+                vm.stack.truncate(base)
+                return false
+            }
             vm.stack[base + rs] = vm_args_array(mut vm, args, nparams)
         }
     }
@@ -1676,6 +1691,11 @@ fn vm_push_closure_frame(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slo
     }
     let args_obj: i32 = -1i32
     if has_arguments {
+        let apos: u32 = vm.program.protos[at].source_start
+        if !vm_check_obj_limit_at(mut vm, proto_id, apos) {
+            vm.stack.truncate(base)
+            return false
+        }
         args_obj = vm_make_arguments(mut vm, args)
     }
     let hbase: u32 = vm.handlers.len().to_u32()
@@ -3162,11 +3182,21 @@ fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Slot>) 
             return .None
         }
         vm.native_depth += 1u32
+        let nroot: u64 = vm.stack.len()
+        vm.stack.push(recv)
+        vm.stack.push(val_obj(id))
+        let nargc: u64 = call_args.len()
+        let nai: u64 = 0u64
+        while nai < nargc {
+            vm.stack.push(call_args[nai])
+            nai += 1u64
+        }
         let out: Slot = if vm.labels.live {
             lbl_dispatch_native(mut vm, id, native_id, data, recv, call_args, false)
         } else {
             vm_dispatch_native(mut vm, native_id, data, recv, call_args, false)
         }
+        vm.stack.truncate(nroot)
         vm.native_depth -= 1u32
         if vm.has_exception || vm.has_fatal {
             return .None
@@ -3304,11 +3334,20 @@ fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs {
             }
             return .None
         }
+        let nroot: u64 = vm.stack.len()
+        vm.stack.push(target)
+        let nargc: u64 = call_args.len()
+        let nai: u64 = 0u64
+        while nai < nargc {
+            vm.stack.push(call_args[nai])
+            nai += 1u64
+        }
         let out: Slot = if vm.labels.live {
             lbl_dispatch_native(mut vm, id, native_id, data, SLOT_UNDEF, call_args, true)
         } else {
             vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, call_args, true)
         }
+        vm.stack.truncate(nroot)
         if vm.has_exception || vm.has_fatal {
             return .None
         }
@@ -3609,13 +3648,220 @@ fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     roots
 }
 
-/// Turns an over-budget heap measurement into the one fatal memory diagnostic.
+/// Turns an over-budget heap measurement into the one fatal memory diagnostic (unlocated, with
+/// optional host setting remedy from `LimitNames.max_heap_bytes`).
 fn vm_set_heap_fatal(mut vm: Vm) {
     if vm.has_fatal {
         return
     }
     vm.has_fatal = true
-    vm.fatal = diag_new(DIAG_MEMORY_LIMIT_EXCEEDED, "The heap exceeded the configured maxHeapBytes budget.")
+    let limit: u64 = vm.limits.max_heap_bytes
+    let msg: str = match diag_limit_name_opt(vm.limits.names.max_heap_bytes) {
+        .Some(setting) => "Execution exceeded its memory limit of ${limit} bytes; raise ${setting}.",
+        .None => "Execution exceeded its memory limit of ${limit} bytes.",
+    }
+    vm.fatal = diag_new(DIAG_MEMORY_LIMIT_EXCEEDED, msg)
+}
+
+/// Live object count in `vm.heap`.
+@inline
+fn vm_live_objs(vm: Vm) -> u64 {
+    let total: u64 = vm.heap.objs.len()
+    let free: u64 = vm.heap.free_objs.len()
+    if total > free { total - free } else { 0u64 }
+}
+
+/// Live string count in `vm.strs`.
+@inline
+fn vm_live_strs(vm: Vm) -> u64 {
+    let total: u64 = vm.strs.entries.len()
+    let free: u64 = vm.strs.free_ids.len()
+    if total > free { total - free } else { 0u64 }
+}
+
+/// Forces one full mark-sweep collection, recalibrating pending promises and namespace cache.
+fn vm_gc_force(mut vm: Vm) {
+    let roots: Vec<Slot> = vm_collect_roots(vm)
+    let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    vm.ns_last_oid = 0xffff_ffffu32
+    let recount: u64 = prom_pending_recount(vm)
+    vm.pending_promises = recount
+}
+
+/// Sets a fatal diagnostic located at the innermost active frame's current instruction site.
+fn vm_set_located_fatal(mut vm: Vm, kind: u8, msg: str) {
+    if vm.has_fatal { return }
+    vm.has_fatal = true
+    let n: u64 = vm.frames.len()
+    if n > 0u64 {
+        let fi: u64 = n - 1u64
+        let pid: u32 = vm.frames[fi].proto_id
+        let off: u32 = vm_current_offset(vm)
+        let info: (u32, u32, str, u32, bool) = vm_proto_line_col(mut vm, pid, off)
+        if info.4 {
+            vm.fatal = diag_with_loc(kind, msg, info.0, info.1)
+            return
+        }
+    }
+    vm.fatal = diag_new(kind, msg)
+}
+
+/// Sets a fatal diagnostic located at an explicit `(proto_id, byte_offset)` site.
+fn vm_set_located_fatal_at(mut vm: Vm, kind: u8, msg: str, pid: u32, off: u32) {
+    if vm.has_fatal { return }
+    vm.has_fatal = true
+    let info: (u32, u32, str, u32, bool) = vm_proto_line_col(mut vm, pid, off)
+    if info.4 {
+        vm.fatal = diag_with_loc(kind, msg, info.0, info.1)
+        return
+    }
+    vm.fatal = diag_new(kind, msg)
+}
+
+/// Checks `Limits.max_objects` before allocating a program object; collects once before stopping
+/// with a located `ObjectLimitExceeded` diagnostic.
+@inline
+fn vm_check_obj_limit(mut vm: Vm) -> bool {
+    if !vm.limits.has_max_objects { return true }
+    if vm.has_fatal { return false }
+    if vm_live_objs(vm) < vm.limits.max_objects { return true }
+    vm_check_obj_limit_slow(mut vm)
+}
+
+priv fn vm_check_obj_limit_slow(mut vm: Vm) -> bool {
+    vm_gc_force(mut vm)
+    let live: u64 = vm_live_objs(vm)
+    if live < vm.limits.max_objects { return true }
+    let setting: str = diag_limit_name_or(vm.limits.names.max_objects, "Limits::max_objects")
+    let msg: str = "Execution reached its live object limit of ${vm.limits.max_objects} (${live} live objects); raise ${setting}."
+    vm_set_located_fatal(mut vm, DIAG_OBJECT_LIMIT_EXCEEDED, msg)
+    false
+}
+
+/// Like `vm_check_obj_limit`, locating the stop at an explicit `(proto_id, byte_offset)` site
+/// (used for rest-parameter array allocation at function entry before the callee frame is pushed).
+fn vm_check_obj_limit_at(mut vm: Vm, pid: u32, off: u32) -> bool {
+    if !vm.limits.has_max_objects { return true }
+    if vm.has_fatal { return false }
+    if vm_live_objs(vm) < vm.limits.max_objects { return true }
+    vm_gc_force(mut vm)
+    let live: u64 = vm_live_objs(vm)
+    if live < vm.limits.max_objects { return true }
+    let setting: str = diag_limit_name_or(vm.limits.names.max_objects, "Limits::max_objects")
+    let msg: str = "Execution reached its live object limit of ${vm.limits.max_objects} (${live} live objects); raise ${setting}."
+    vm_set_located_fatal_at(mut vm, DIAG_OBJECT_LIMIT_EXCEEDED, msg, pid, off)
+    false
+}
+
+/// Checks `Limits.max_strings` before allocating a new program string; collects once before
+/// stopping with a located `StringLimitExceeded` diagnostic.
+@inline
+fn vm_check_str_limit(mut vm: Vm) -> bool {
+    if !vm.limits.has_max_strings { return true }
+    if vm.has_fatal { return false }
+    if vm_live_strs(vm) < vm.limits.max_strings { return true }
+    vm_check_str_limit_slow(mut vm)
+}
+
+priv fn vm_check_str_limit_slow(mut vm: Vm) -> bool {
+    vm_gc_force(mut vm)
+    let live: u64 = vm_live_strs(vm)
+    if live < vm.limits.max_strings { return true }
+    let setting: str = diag_limit_name_or(vm.limits.names.max_strings, "Limits::max_strings")
+    let msg: str = "Execution reached its live string limit of ${vm.limits.max_strings} (${live} live strings); raise ${setting}."
+    vm_set_located_fatal(mut vm, DIAG_STRING_LIMIT_EXCEEDED, msg)
+    false
+}
+
+/// Interns property key `text`, returning an existing live atom without charging or hitting
+/// `max_strings`, and checking `max_strings` + `max_heap_bytes` when a brand-new key is interned.
+fn vm_intern_key(mut vm: Vm, text: str) -> Option<u32> {
+    if text.len == 0u64 { return .Some(ATOM_EMPTY) }
+    let existing_opt: Option<u32> = try { .Some(vm.strs.intern.get(text)?) } catch { std.NotFound { .. } => .None }
+    if existing_opt is .Some(existing) {
+        if existing.to_u64() < vm.strs.entries.len() && vm.strs.entries[existing.to_u64()].alive {
+            return .Some(existing)
+        }
+    }
+    if !vm_check_str_limit(mut vm) { return .None }
+    if vm.limits.has_max_heap_bytes {
+        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len)
+    }
+    .Some(str_intern(mut vm.strs, text))
+}
+
+/// Allocates UTF-8 string `text` with `max_strings` and `max_heap_bytes` checks.
+fn vm_str_alloc_checked(mut vm: Vm, text: str) -> Option<u32> {
+    if text.len == 0u64 { return .Some(ATOM_EMPTY) }
+    if !vm_check_str_limit(mut vm) { return .None }
+    if vm.limits.has_max_heap_bytes {
+        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len)
+    }
+    .Some(str_alloc(mut vm.strs, text))
+}
+
+/// Allocates UTF-16 string `units` with `max_strings` and `max_heap_bytes` checks.
+fn vm_str_utf16_checked(mut vm: Vm, move units: Vec<u16>) -> Option<u32> {
+    let n: u64 = units.len()
+    if n == 0u64 { return .Some(ATOM_EMPTY) }
+    if !vm_check_str_limit(mut vm) { return .None }
+    if vm.limits.has_max_heap_bytes {
+        gc_meter_charge(mut vm.meter, STRING_BYTES + n * 2u64)
+    }
+    .Some(str_alloc_utf16(mut vm.strs, move units))
+}
+
+/// Allocates single UTF-16 code unit `unit` with `max_strings` and `max_heap_bytes` checks.
+/// ASCII characters are interned once so repeated single-ASCII slices reuse one live atom.
+fn vm_char_str_checked(mut vm: Vm, unit: u16) -> Option<u32> {
+    if unit < 128u16 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(unit.to_u8())
+        let s: str = b.to_str() ?? ""
+        return vm_intern_key(mut vm, s)
+    }
+    let u: Vec<u16> = [unit]
+    vm_str_utf16_checked(mut vm, move u)
+}
+
+/// Interns decimal integer property key `idx` with `max_strings` and `max_heap_bytes` checks.
+fn vm_intern_u32_key(mut vm: Vm, idx: u32) -> Option<u32> {
+    vm_intern_key(mut vm, "${idx}")
+}
+
+/// Slices UTF-16 code units `[lo, hi)` of string `id` with `max_strings` and `max_heap_bytes` checks.
+fn vm_str_slice_checked(mut vm: Vm, id: u32, lo: u64, hi: u64) -> Option<u32> {
+    let n: u64 = str_len_utf16(vm.strs, id)
+    if lo >= hi || lo >= n { return .Some(ATOM_EMPTY) }
+    let end: u64 = if hi > n { n } else { hi }
+    if lo == 0u64 && end == n { return .Some(id) }
+    if end - lo == 1u64 {
+        if str_code_unit_at(vm.strs, id, lo) is .Some(u) {
+            if u < 128u16 { return vm_char_str_checked(mut vm, u) }
+        }
+    }
+    if !vm_check_str_limit(mut vm) { return .None }
+    if vm.limits.has_max_heap_bytes {
+        gc_meter_charge(mut vm.meter, STRING_BYTES + (end - lo) * 2u64)
+    }
+    .Some(str_slice_utf16(mut vm.strs, id, lo, end))
+}
+
+/// Concatenates `a` and `b` with `MAX_STRING_LEN`, `max_strings`, and `max_heap_bytes` checks.
+fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
+    let la: u64 = str_len_utf16(vm.strs, a)
+    let lb: u64 = str_len_utf16(vm.strs, b)
+    if la + lb > MAX_STRING_LEN {
+        vm_throw_range(mut vm, "Invalid string length")
+        return .None
+    }
+    if la == 0u64 { return .Some(b) }
+    if lb == 0u64 { return .Some(a) }
+    if !vm_check_str_limit(mut vm) { return .None }
+    if vm.limits.has_max_heap_bytes {
+        gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb)
+    }
+    .Some(str_concat(mut vm.strs, a, b))
 }
 
 /// Collects when the meter says the heap grew enough to be worth a walk.
@@ -4298,6 +4544,7 @@ fn vm_resume_loop(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStor
 
 /// A closure object for prototype `proto_id`, resolving its capture list against frame `fi`.
 fn vm_make_closure(mut vm: Vm, proto_id: u32, fi: u64) -> Slot {
+    if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
     let closure_proto: i32 = vm.protos.function_proto.to_i32()
     let id: u32 = heap_alloc_closure(mut vm.heap, closure_proto, proto_id)
     if proto_id.to_u64() < vm.program.protos.len() {
@@ -4737,6 +4984,10 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                 continue
             }
             44u8 => { // OP_NEW_OBJECT
+                if vm.limits.has_max_objects && vm_live_objs(vm) >= vm.limits.max_objects {
+                    vm.frames[fi].pc = pc.to_u32()
+                    if !vm_check_obj_limit(mut vm) { break }
+                }
                 let proto: i32 = vm.protos.object_proto.to_i32()
                 let id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
                 if a > 0u32 && a <= 64u32 {
@@ -4746,6 +4997,10 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                 continue
             }
             45u8 => { // OP_NEW_ARRAY
+                if vm.limits.has_max_objects && vm_live_objs(vm) >= vm.limits.max_objects {
+                    vm.frames[fi].pc = pc.to_u32()
+                    if !vm_check_obj_limit(mut vm) { break }
+                }
                 let proto: i32 = vm.protos.array_proto.to_i32()
                 let id: u32 = heap_alloc_array(mut vm.heap, proto)
                 let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
@@ -5080,7 +5335,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                     vm.stack.truncate(n - 1u64)
                     continue
                 }
-                if !vm.limits.has_max_heap_bytes && val_is_str(lhs) {
+                if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(lhs) {
                     if val_is_str(rhs) {
                         let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
                         vm.stack[n - 2u64] = val_str(joined)
@@ -5246,13 +5501,13 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                     // string joined with an integer, whose decimal spelling is written straight into
                     // the grow arena instead of being formed and then copied. Bounded heaps take the
                     // cold path so the heap meter accounts for every concatenated grow buffer.
-                    if val_is_str(lhs) && val_is_str(rhs) {
+                    if !vm.limits.has_max_strings && val_is_str(lhs) && val_is_str(rhs) {
                         let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
                         vm.stack[n - 2u64] = val_str(joined)
                         vm.stack.truncate(n - 1u64)
                         continue
                     }
-                    if val_is_str(lhs) && vm_val_is_num(rhs) {
+                    if !vm.limits.has_max_strings && val_is_str(lhs) && vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
                         if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
                             let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(lhs), x.to_i64())
@@ -5776,7 +6031,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                     vm.stack[slot] = vm_val_num(vm_val_as_num(cur) + vm_val_as_num(rhs))
                     continue
                 }
-                if !vm.limits.has_max_heap_bytes && val_is_str(cur) {
+                if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) {
                     if val_is_str(rhs) {
                         vm.stack[slot] = val_str(str_concat(mut vm.strs, val_as_id(cur), val_as_id(rhs)))
                         continue
@@ -6184,7 +6439,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                         vm.stack.truncate(n - 1u64)
                         continue
                     }
-                    if !vm.limits.has_max_heap_bytes && val_is_str(cur) && val_is_str(rhs) {
+                    if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) && val_is_str(rhs) {
                         let joined: u32 = if b == 1u32 {
                             str_concat_sole(mut vm.strs, val_as_id(cur), val_as_id(rhs))
                         } else {
@@ -6194,7 +6449,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                         vm.stack.truncate(n - 1u64)
                         continue
                     }
-                    if !vm.limits.has_max_heap_bytes && val_is_str(cur) && vm_val_is_num(rhs) {
+                    if !vm.limits.has_max_heap_bytes && !vm.limits.has_max_strings && val_is_str(cur) && vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
                         if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
                             let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(cur), x.to_i64())
@@ -6705,7 +6960,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps
                                     if val_is_str(a0) {
                                         res = a0
                                         answered = true
-                                    } else if vm_val_is_num(a0) {
+                                    } else if !vm.limits.has_max_strings && !vm.limits.has_max_heap_bytes && vm_val_is_num(a0) {
                                         let fx: f64 = vm_val_as_num(a0)
                                         if fx >= -2147483648.0f64 && fx <= 2147483647.0f64 && fx.trunc() == fx {
                                             res = val_str(str_alloc_i64(mut vm.strs, fx.to_i64()))
@@ -8654,6 +8909,7 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
     } else if op == OP_ARGUMENTS {
         let args_obj: i32 = vm.frames[fi].args_obj
         if args_obj < 0i32 {
+            if !vm_check_obj_limit(mut vm) { return 2u8 }
             let empty: Vec<Slot> = []
             let made: i32 = vm_make_arguments(mut vm, empty)
             vm.frames[fi].args_obj = made
@@ -8662,6 +8918,7 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
             vm.stack.push(val_obj(args_obj.to_u32()))
         }
     } else if op == OP_REST {
+        if !vm_check_obj_limit(mut vm) { return 2u8 }
         let pid: u32 = vm.frames[fi].proto_id
         let np: u64 = vm.program.protos[pid.to_u64()].nparams.to_u64()
         let args_obj: i32 = vm.frames[fi].args_obj
@@ -8762,10 +9019,12 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
             }
         }
     } else if op == OP_NEW_OBJECT {
+        if !vm_check_obj_limit(mut vm) { return 2u8 }
         let proto: i32 = vm.protos.object_proto.to_i32()
         let id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
         vm.stack.push(val_obj(id))
     } else if op == OP_NEW_ARRAY {
+        if !vm_check_obj_limit(mut vm) { return 2u8 }
         let n: u64 = a.to_u64()
         let vals: Vec<Slot> = vm_take_args(mut vm, n)
         let proto: i32 = vm.protos.array_proto.to_i32()
@@ -9277,7 +9536,9 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
         if left is .Some(lid) {
             let right: Option<u32> = ops_to_string(mut vm, rhs)
             if right is .Some(rid) {
-                let joined: u32 = str_concat(mut vm.strs, lid, rid)
+                let joined_opt: Option<u32> = vm_str_concat_checked(mut vm, lid, rid)
+                if joined_opt is .None { return 0u8 }
+                let joined: u32 = if joined_opt is .Some(j) { j } else { ATOM_EMPTY }
                 let r: Slot = val_str(joined)
                 if val_is_lbl(lhs) || val_is_lbl(rhs) {
                     let set: u32 = lbl_union(mut vm, lbl_set_of(vm, lhs), lbl_set_of(vm, rhs))

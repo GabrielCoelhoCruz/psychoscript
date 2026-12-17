@@ -256,7 +256,9 @@ fn sc_keystore_lookup(ks: CryptoKeyStore, id_str: str) -> Option<u64> {
     if ks.prefix.len == 0u64 { return .None }
     if !lbl_str_starts_with(id_str, ks.prefix) { return .None }
     let ib: [u8] = id_str
-    let idx_opt: Option<u64> = std_parse_u64_strict(ib[ks.prefix.len..ib.len])
+    let rest: [u8] = ib[ks.prefix.len..ib.len]
+    if rest.len == 0u64 || (rest.len > 1u64 && rest[0u64] == 48u8) { return .None }
+    let idx_opt: Option<u64> = std_parse_u64_strict(rest)
     match idx_opt {
         .Some(idx) => if idx < ks.keys.len() { .Some(idx) } else { .None }
         .None => .None

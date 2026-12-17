@@ -67,6 +67,7 @@ shareable extern service PsHostAbi {
         name: [u8],
         mut out_buf: [u8],
     ) -> i64 = "ps_c_invoke_module";
+    fn write_reply(src: [u8]) -> i64 = "ps_c_write_reply";
     fn reply_len() -> i64 = "ps_c_reply_len";
     fn take_reply(mut out_buf: [u8]) -> i64 = "ps_c_take_reply";
     fn sys_random(mut out_buf: [u8]) -> i64 = "ps_sys_random";
@@ -701,6 +702,9 @@ fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot n
         return host_finish_error(mut vm, bad, is_async)
     }
     let raw_value: Slot = if parsed is .Some(x) { x } else { SLOT_UNDEF }
+    if text.contains("__ps_typed") {
+        raw_value = host_hydrate_typed_slot(mut vm, raw_value, 0u32)
+    }
     let value: Slot = if text.contains("__ps_labeled") {
         let h: Slot = lbl_hydrate_from_host_slot(mut vm, raw_value, "Host function", 0u32)
         if vm.has_exception {
@@ -721,12 +725,68 @@ fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot n
 /// A clean ASCII document - one primitive, a string, or a plain object or array of them - is built
 /// straight into the heap from the bytes, with no copy and no parser state, which is what most host
 /// calls answer. Anything else is decoded once and handed to [[host_finish_value]], exactly as before.
+priv fn host_hydrate_typed_slot(mut vm: Vm, s: Slot, depth: u32) -> Slot {
+    if depth > vm.limits.max_value_depth || !val_is_obj(s) { return s }
+    let oid: u32 = val_as_id(s)
+    if !ops_obj_live(vm, oid) { return s }
+    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+    if kind == KIND_ARRAY {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        let n: u64 = vm.heap.arrays[p].len()
+        for i in 0..n {
+            let item: Slot = vm.heap.arrays[p][i]
+            let rev: Slot = host_hydrate_typed_slot(mut vm, item, depth + 1u32)
+            vm.heap.arrays[p][i] = rev
+        }
+        return s
+    }
+    if kind == KIND_ORDINARY {
+        let nprops: u64 = vm.heap.objs[oid.to_u64()].props.len()
+        if nprops == 1u64 {
+            let pr: Prop = vm.heap.objs[oid.to_u64()].props[0u64]
+            if !pr.is_sym && str_get_utf8(vm.strs, pr.key) == "__ps_typed" && val_is_obj(pr.val) {
+                let pid: u32 = val_as_id(pr.val)
+                if ops_obj_live(vm, pid) && vm.heap.objs[pid.to_u64()].kind == KIND_ARRAY {
+                    let pp: u64 = vm.heap.objs[pid.to_u64()].payload.to_u64()
+                    if vm.heap.arrays[pp].len() == 2u64 {
+                        let kslot: Slot = vm.heap.arrays[pp][0u64]
+                        let bslot: Slot = vm.heap.arrays[pp][1u64]
+                        if val_is_num(kslot) && val_is_obj(bslot) {
+                            let ek_f: f64 = val_as_num(kslot)
+                            let bid: u32 = val_as_id(bslot)
+                            if ek_f >= 0.0f64 && ek_f <= 13.0f64 && ops_obj_live(vm, bid) && vm.heap.objs[bid.to_u64()].kind == KIND_ARRAY {
+                                let bp: u64 = vm.heap.objs[bid.to_u64()].payload.to_u64()
+                                let bn: u64 = vm.heap.arrays[bp].len()
+                                let raw: Vec<u8> = Vec.with_capacity<u8>(bn)
+                                for bi in 0..bn {
+                                    let bv: Slot = vm.heap.arrays[bp][bi]
+                                    let byte_u: u8 = if val_is_num(bv) { (val_as_num(bv).to_u64() & 255u64).to_u8() } else { 0u8 }
+                                    raw.push(byte_u)
+                                }
+                                return bi_typed_from_raw_bytes(mut vm, ek_f.to_u64().to_u8(), move raw)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..nprops {
+            let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+            if (pr.flags & PROP_ACCESSOR) == 0u8 {
+                let rev: Slot = host_hydrate_typed_slot(mut vm, pr.val, depth + 1u32)
+                vm.heap.objs[oid.to_u64()].props[i].val = rev
+            }
+        }
+    }
+    s
+}
+
 priv fn host_bytes_has_lbl_marker(b: [u8]) -> bool {
-    // Fast scan for "__ps_labeled" (starts with two underscores '_' = 95)
-    if b.len < 16u64 { return false }
-    let lim: u64 = b.len - 12u64
+    // Fast scan for "__ps_labeled" or "__ps_typed" (both start with "__ps_")
+    if b.len < 10u64 { return false }
+    let lim: u64 = b.len - 9u64
     for i in 0..lim {
-        if b[i] == 95u8 && b[i + 1u64] == 95u8 && b[i + 2u64] == 112u8 && b[i + 3u64] == 115u8 && b[i + 4u64] == 95u8 && b[i + 5u64] == 108u8 {
+        if b[i] == 95u8 && b[i + 1u64] == 95u8 && b[i + 2u64] == 112u8 && b[i + 3u64] == 115u8 && b[i + 4u64] == 95u8 && (b[i + 5u64] == 108u8 || b[i + 5u64] == 116u8) {
             return true
         }
     }
@@ -737,7 +797,11 @@ priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs {
     let slice: [u8] = vm.host_out.view_of()[0u64..nbytes]
     let maybe_lbl: bool = host_bytes_has_lbl_marker(slice)
     if !maybe_lbl {
-        let fast: Option<Slot> = host_fast_json(mut vm.heap, mut vm.strs, vm.protos.object_proto.to_i32(), vm.protos.array_proto.to_i32(), vm.limits.max_value_depth, slice)
+        let fast: Option<Slot> = if !vm.limits.has_max_objects && !vm.limits.has_max_strings && !vm.limits.has_max_heap_bytes {
+            host_fast_json(mut vm.heap, mut vm.strs, vm.protos.object_proto.to_i32(), vm.protos.array_proto.to_i32(), vm.limits.max_value_depth, slice)
+        } else {
+            .None
+        }
         if fast is .Some(v) {
             if !is_async { return v }
             return host_defer_promise(mut vm, v, false)
@@ -1121,7 +1185,9 @@ priv fn host_args_json_to_vm_scratch(mut vm: Vm, args: Vec<Slot>, at: u64) -> bo
         let from: u64 = vm.host_args.len()
         if !host_write_fast_json(vm.heap, vm.strs, args[i], 0u32, max_depth, mut vm.host_args) {
             vm.host_args.truncate(from)
+            vm.json_boundary_mode = 1u8
             let r: Result<str, Diagnostic> = ops_value_to_json(mut vm, args[i], max_depth)
+            vm.json_boundary_mode = 0u8
             if r is .Err(e) {
                 let msg: str = if e.message.starts_with("A BigInt cannot cross to the host") {
                     let callee: str = if at < vm.host_fns.len() { vm.host_fns[at].name.clone() } else { "host" }
@@ -1159,7 +1225,9 @@ priv fn host_args_json_into(mut vm: Vm, args: Vec<Slot>, at: u64, mut out: std.b
         let from: u64 = out.len()
         if !host_write_fast_json(vm.heap, vm.strs, args[i], 0u32, max_depth, mut out) {
             out.truncate(from)
+            vm.json_boundary_mode = 1u8
             let r: Result<str, Diagnostic> = ops_value_to_json(mut vm, args[i], max_depth)
+            vm.json_boundary_mode = 0u8
             if r is .Err(e) {
                 let msg: str = if e.message.starts_with("A BigInt cannot cross to the host") {
                     let callee: str = if at < vm.host_fns.len() { vm.host_fns[at].name.clone() } else { "host" }

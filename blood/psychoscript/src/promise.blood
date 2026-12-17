@@ -1520,9 +1520,8 @@ fn prom_comb_all_step(mut vm: Vm, aux: u32, index: u32, value: Slot) -> bool {
     let left: u32 = vm.heap.combinators[at].remaining
     if left <= 1u32 { return false }
     let i: u64 = index.to_u64()
-    if i < vm.heap.combinators[at].results.len() {
-        vm.heap.combinators[at].results[i] = value
-    }
+    if i >= vm.heap.combinators[at].results.len() { return false }
+    vm.heap.combinators[at].results[i] = value
     vm.heap.combinators[at].remaining = left - 1u32
     true
 }
@@ -1543,6 +1542,8 @@ fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, va
         }
         return
     }
+    if index.to_u64() >= vm.heap.combinators[at].results.len() { return }
+    if vm.heap.combinators[at].remaining == 0u32 { return }
     if kind == REACT_COMB_ALL {
         if is_reject {
             vm.heap.combinators[at].done = true
@@ -1555,7 +1556,10 @@ fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, va
     }
     if kind == REACT_COMB_SETTLED {
         let record: Slot = prom_settled_record(mut vm, is_reject, value)
-        prom_comb_store(mut vm, aux.to_u64(), index, record)
+        let now: u64 = aux.to_u64()
+        if now >= vm.heap.combinators.len() || vm.heap.combinators[now].done { return }
+        if index.to_u64() >= vm.heap.combinators[now].results.len() || vm.heap.combinators[now].remaining == 0u32 { return }
+        prom_comb_store(mut vm, now, index, record)
         prom_comb_done_one(mut vm, aux, out)
         return
     }
@@ -1568,7 +1572,8 @@ fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, va
         let now: u64 = aux.to_u64()
         prom_comb_store(mut vm, now, index, value)
         let left: u32 = vm.heap.combinators[now].remaining
-        if left > 0u32 { vm.heap.combinators[now].remaining = left - 1u32 }
+        if left == 0u32 { return }
+        vm.heap.combinators[now].remaining = left - 1u32
         if vm.heap.combinators[now].remaining == 0u32 {
             vm.heap.combinators[now].done = true
             let agg: Slot = prom_aggregate_error(mut vm, aux)
@@ -1582,7 +1587,8 @@ fn prom_comb_done_one(mut vm: Vm, aux: u32, out: u32) needs { ps.Host, ps.Secret
     let at: u64 = aux.to_u64()
     if at >= vm.heap.combinators.len() { return }
     let left: u32 = vm.heap.combinators[at].remaining
-    if left > 0u32 { vm.heap.combinators[at].remaining = left - 1u32 }
+    if left == 0u32 { return }
+    vm.heap.combinators[at].remaining = left - 1u32
     if vm.heap.combinators[at].remaining != 0u32 { return }
     vm.heap.combinators[at].done = true
     let arr: Slot = prom_results_array(mut vm, aux)

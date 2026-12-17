@@ -78,7 +78,10 @@ priv fn bi_str_unit_at(tbl: StrTable, id: u32, idx: u64) -> u16 {
 /// A fresh string id for `units`, the empty string for no units.
 priv fn bi_str_from_units(mut vm: Vm, move units: Vec<u16>) -> u32 {
     if units.len() == 0u64 { return ATOM_EMPTY };
-    str_alloc_utf16(mut vm.strs, units)
+    match vm_str_utf16_checked(mut vm, move units) {
+        .Some(id) => id,
+        .None => ATOM_EMPTY,
+    }
 }
 
 /// Charges `bytes` of newly built string text to the heap meter; `.false` once the budget is spent.
@@ -423,10 +426,10 @@ priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
         let n: Option<f64> = ops_builtin_number(mut vm, args[0]);
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF };
         let c: u32 = val_to_uint32(x) & 0xffffu32;
-        if c < 128u32 { return val_str(str_from_ascii_byte(mut vm.strs, c.to_u8())) };
-        let units: Vec<u16> = std.Vec.with_capacity<u16>(1u64);
-        units.push(c.to_u16());
-        return val_str(bi_str_from_units(mut vm, units));
+        match vm_char_str_checked(mut vm, c.to_u16()) {
+            .Some(sid) => return val_str(sid),
+            .None => return SLOT_UNDEF,
+        }
     };
     let units: Vec<u16> = std.Vec.with_capacity<u16>(args.len());
     for i: u64 in 0..args.len() {
@@ -627,7 +630,10 @@ priv fn bi_str_m_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     };
     if to <= from { return val_str(ATOM_EMPTY) };
     if from == 0u64 && to == n { return val_str(this_id) };
-    val_str(str_slice_utf16(mut vm.strs, this_id, from, to))
+    match vm_str_slice_checked(mut vm, this_id, from, to) {
+        .Some(sid) => val_str(sid),
+        .None => SLOT_UNDEF,
+    }
 }
 
 /// String.prototype.substring.
@@ -648,7 +654,10 @@ priv fn bi_str_m_substring(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
     let to: u64 = if a < b { b } else { a };
     if to <= from { return val_str(ATOM_EMPTY) };
     if from == 0u64 && to == n { return val_str(this_id) };
-    val_str(str_slice_utf16(mut vm.strs, this_id, from, to))
+    match vm_str_slice_checked(mut vm, this_id, from, to) {
+        .Some(sid) => val_str(sid),
+        .None => SLOT_UNDEF,
+    }
 }
 
 /// String.prototype.substr.
@@ -769,7 +778,10 @@ priv fn bi_str_trim_id(mut vm: Vm, id: u32, left: bool, right: bool) -> u32 {
         };
     };
     if start == 0u64 && end == n { return id };
-    str_slice_utf16(mut vm.strs, id, start, end)
+    match vm_str_slice_checked(mut vm, id, start, end) {
+        .Some(sid) => sid,
+        .None => ATOM_EMPTY,
+    }
 }
 
 /// The simple case mapping of id (ASCII fast, UnicodeData.txt per scalar above it).
@@ -1031,8 +1043,13 @@ priv fn bi_str_units_has_lone(units: Vec<u16>) -> bool {
 /// A canonical property-key id for units: interned when well formed, allocated when not.
 priv fn bi_str_intern_units(mut vm: Vm, move units: Vec<u16>) -> u32 {
     if units.len() == 0u64 { return ATOM_EMPTY };
-    if bi_str_units_has_lone(units) { return str_alloc_utf16(mut vm.strs, units) };
-    str_intern(mut vm.strs, str_utf16_to_utf8_lossy(units))
+    if bi_str_units_has_lone(units) {
+        return match vm_str_utf16_checked(mut vm, move units) { .Some(id) => id, .None => ATOM_EMPTY };
+    };
+    match vm_intern_key(mut vm, str_utf16_to_utf8_lossy(units)) {
+        .Some(id) => id,
+        .None => ATOM_EMPTY,
+    }
 }
 
 /// String.prototype.split's limit: ToUint32, 2^32-1 when absent.
@@ -1053,13 +1070,8 @@ priv fn bi_str_split_string(mut vm: Vm, hay: u32, sep: u32, limit: u32, arr: u32
         let i: u64 = 0;
         while i < n && count < lim {
             let u: u16 = bi_str_unit_at(vm.strs, hay, i);
-            if u < 0x80u16 {
-                let piece: u32 = str_from_ascii_byte(mut vm.strs, u.to_u8());
-                bi_str_array_push(mut vm, arr, val_str(piece));
-            } else {
-                let piece: u32 = str_slice_utf16(mut vm.strs, hay, i, i + 1u64);
-                bi_str_array_push(mut vm, arr, val_str(piece));
-            };
+            let piece: u32 = match vm_char_str_checked(mut vm, u) { .Some(v) => v, .None => return };
+            bi_str_array_push(mut vm, arr, val_str(piece));
             count = count + 1u64;
             i = i + 1u64;
         };
@@ -1070,14 +1082,14 @@ priv fn bi_str_split_string(mut vm: Vm, hay: u32, sep: u32, limit: u32, arr: u32
     while going {
         let at: i64 = str_index_of(vm.strs, hay, sep, p);
         if at < 0i64 { break };
-        let piece: u32 = str_slice_utf16(mut vm.strs, hay, p, at.to_u64());
+        let piece: u32 = match vm_str_slice_checked(mut vm, hay, p, at.to_u64()) { .Some(v) => v, .None => return };
         bi_str_array_push(mut vm, arr, val_str(piece));
         count = count + 1u64;
         if count >= lim { return };
         p = at.to_u64() + sep_len;
         if p > n { going = false };
     };
-    let tail: u32 = str_slice_utf16(mut vm.strs, hay, p, n);
+    let tail: u32 = match vm_str_slice_checked(mut vm, hay, p, n) { .Some(v) => v, .None => return };
     bi_str_array_push(mut vm, arr, val_str(tail));
 }
 
@@ -1106,7 +1118,7 @@ priv fn bi_str_split_regex(mut vm: Vm, hay: u32, re_id: u32, limit: u32, arr: u3
             q = q + 1u64;
             continue;
         };
-        let piece: u32 = str_slice_utf16(mut vm.strs, hay, p, mstart);
+        let piece: u32 = match vm_str_slice_checked(mut vm, hay, p, mstart) { .Some(v) => v, .None => return false };
         bi_str_array_push(mut vm, arr, val_str(piece));
         count = count + 1u64;
         if count >= lim { return true };
@@ -1122,7 +1134,7 @@ priv fn bi_str_split_regex(mut vm: Vm, hay: u32, re_id: u32, limit: u32, arr: u3
         p = e;
         q = p;
     };
-    let tail: u32 = str_slice_utf16(mut vm.strs, hay, p, n);
+    let tail: u32 = match vm_str_slice_checked(mut vm, hay, p, n) { .Some(v) => v, .None => return false };
     bi_str_array_push(mut vm, arr, val_str(tail));
     true
 }
@@ -1145,16 +1157,27 @@ priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         bi_str_array_push(mut vm, arr, val_str(this_id));
         return val_obj(arr);
     };
+    let root_mark: u64 = vm.stack.len();
+    vm.stack.push(val_obj(arr));
     if bi_str_is_regexp(vm, sep) {
-        if !bi_str_charge(mut vm, str_len_utf16(vm.strs, this_id) * 2u64) { return SLOT_UNDEF };
+        if !bi_str_charge(mut vm, str_len_utf16(vm.strs, this_id) * 2u64) {
+            vm.stack.truncate(root_mark);
+            return SLOT_UNDEF;
+        };
         let ok: bool = bi_str_split_regex(mut vm, this_id, val_as_id(sep), limit, arr);
-        if !ok { return SLOT_UNDEF };
+        vm.stack.truncate(root_mark);
+        if !ok || vm.has_fatal { return SLOT_UNDEF };
         return val_obj(arr);
     };
     let sep_opt: Option<u32> = ops_to_string(mut vm, sep);
-    let sid: u32 = match sep_opt { .Some(v) => v, .None => return SLOT_UNDEF };
-    if !bi_str_charge(mut vm, str_len_utf16(vm.strs, this_id) * 2u64) { return SLOT_UNDEF };
+    let sid: u32 = match sep_opt { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return SLOT_UNDEF } };
+    if !bi_str_charge(mut vm, str_len_utf16(vm.strs, this_id) * 2u64) {
+        vm.stack.truncate(root_mark);
+        return SLOT_UNDEF;
+    };
     bi_str_split_string(mut vm, this_id, sid, limit, arr);
+    vm.stack.truncate(root_mark);
+    if vm.has_fatal { return SLOT_UNDEF };
     val_obj(arr)
 }
 
@@ -1317,13 +1340,15 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         return m;
     };
     let arr: u32 = bi_str_new_array(mut vm);
+    let root_mark: u64 = vm.stack.len();
+    vm.stack.push(val_obj(arr));
     let n: u64 = str_len_utf16(vm.strs, this_id);
     let scan: u64 = 0u64;
     let going: bool = true;
     while going {
-        if !vm_check_limits(mut vm, 1u64) { return SLOT_UNDEF };
+        if !vm_check_limits(mut vm, 1u64) { vm.stack.truncate(root_mark); return SLOT_UNDEF };
         let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, this_id, scan);
-        let m: Slot = match m_opt { .Some(v) => v, .None => return SLOT_UNDEF };
+        let m: Slot = match m_opt { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return SLOT_UNDEF } };
         if val_is_null(m) { break };
         let mtext: Slot = bi_str_match_elem(vm, m, 0u64);
         bi_str_array_push(mut vm, arr, mtext);
@@ -1332,6 +1357,7 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         let next_s: u64 = if mlen == 0u64 { mstart + 1u64 } else { mstart + mlen }; scan = if next_s <= scan { scan + 1u64 } else { next_s };
         if scan > n { going = false };
     };
+    vm.stack.truncate(root_mark);
     if bi_str_array_len(vm, arr) == 0u64 { return SLOT_NULL };
     val_obj(arr)
 }
@@ -1360,11 +1386,13 @@ priv fn bi_str_m_match_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
         let li_len: u64 = val_to_length(li_f);
         scan = if li_len > n + 1u64 { n + 1u64 } else { li_len };
     };
+    let root_mark: u64 = vm.stack.len();
+    vm.stack.push(val_obj(arr));
     let going: bool = true;
     while going {
-        if !vm_check_limits(mut vm, 1u64) { return SLOT_UNDEF };
+        if !vm_check_limits(mut vm, 1u64) { vm.stack.truncate(root_mark); return SLOT_UNDEF };
         let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, this_id, scan);
-        let m: Slot = match m_opt { .Some(v) => v, .None => return SLOT_UNDEF };
+        let m: Slot = match m_opt { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return SLOT_UNDEF } };
         if val_is_null(m) { break };
         bi_str_array_push(mut vm, arr, m);
         let mlen: u64 = bi_str_match_text_len(vm, m);
@@ -1372,6 +1400,7 @@ priv fn bi_str_m_match_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
         let next_s: u64 = if mlen == 0u64 { mstart + 1u64 } else { mstart + mlen }; scan = if next_s <= scan { scan + 1u64 } else { next_s };
         if scan > n { going = false };
     };
+    vm.stack.truncate(root_mark);
     let proto: i32 = vm.protos.iter_proto.to_i32();
     let iter_id: u32 = heap_alloc_iter(mut vm.heap, proto, ITER_ARRAY, val_obj(arr));
     val_obj(iter_id)
@@ -1759,7 +1788,9 @@ priv fn bi_json_parse_value(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
     let c: u16 = p.units[p.pos];
     if c == 0x22u16 {
         let units: Vec<u16> = match bi_json_scan_string(mut p) { .Some(u) => u, .None => return .None };
-        return .Some(val_str(bi_str_from_units(mut vm, units)));
+        let sid: u32 = bi_str_from_units(mut vm, units);
+        if vm.has_fatal { return .None };
+        return .Some(val_str(sid));
     };
     if c == 0x7bu16 { return bi_json_parse_object(mut vm, mut p) };
     if c == 0x5bu16 { return bi_json_parse_array(mut vm, mut p) };
@@ -1802,34 +1833,44 @@ priv fn bi_json_parse_object(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot
     };
     p.depth = p.depth + 1u32;
     p.pos = p.pos + 1u64;
+    if !vm_check_obj_limit(mut vm) { return .None };
     let proto: i32 = vm.protos.object_proto.to_i32();
     let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32);
+    let root_mark: u64 = vm.stack.len();
+    vm.stack.push(val_obj(oid));
     bi_json_skip_ws(mut p);
     if p.pos < p.units.len() && p.units[p.pos] == 0x7du16 {
         p.pos = p.pos + 1u64;
         p.depth = p.depth - 1u32;
+        vm.stack.truncate(root_mark);
         return .Some(val_obj(oid));
     };
     loop {
         bi_json_skip_ws(mut p);
         if p.pos >= p.units.len() || p.units[p.pos] != 0x22u16 {
             p.ok = false;
+            vm.stack.truncate(root_mark);
             return .None;
         };
-        let key_units: Vec<u16> = match bi_json_scan_string(mut p) { .Some(u) => u, .None => return .None };
+        let key_units: Vec<u16> = match bi_json_scan_string(mut p) { .Some(u) => u, .None => { vm.stack.truncate(root_mark); return .None } };
         let key: u32 = bi_str_intern_units(mut vm, key_units);
+        if vm.has_fatal { vm.stack.truncate(root_mark); return .None };
+        vm.stack.push(val_str(key));
         bi_json_skip_ws(mut p);
         if p.pos >= p.units.len() || p.units[p.pos] != 0x3au16 {
             p.ok = false;
+            vm.stack.truncate(root_mark);
             return .None;
         };
         p.pos = p.pos + 1u64;
         let parsed: Option<Slot> = bi_json_parse_value(mut vm, mut p);
-        let v: Slot = match parsed { .Some(x) => x, .None => return .None };
+        let v: Slot = match parsed { .Some(x) => x, .None => { vm.stack.truncate(root_mark); return .None } };
+        vm.stack.truncate(root_mark + 1u64);
         obj_define_prop(mut vm.heap, oid, key, false, v, PROP_DEFAULT);
         bi_json_skip_ws(mut p);
         if p.pos >= p.units.len() {
             p.ok = false;
+            vm.stack.truncate(root_mark);
             return .None;
         };
         let d: u16 = p.units[p.pos];
@@ -1840,11 +1881,14 @@ priv fn bi_json_parse_object(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot
         if d == 0x7du16 {
             p.pos = p.pos + 1u64;
             p.depth = p.depth - 1u32;
+            vm.stack.truncate(root_mark);
             return .Some(val_obj(oid));
         };
         p.ok = false;
+        vm.stack.truncate(root_mark);
         return .None;
     };
+    vm.stack.truncate(root_mark);
     .None
 }
 
@@ -1856,22 +1900,27 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
     };
     p.depth = p.depth + 1u32;
     p.pos = p.pos + 1u64;
+    if !vm_check_obj_limit(mut vm) { return .None };
     let proto: i32 = vm.protos.array_proto.to_i32();
     let aid: u32 = heap_alloc_array(mut vm.heap, proto);
     let payload: u32 = vm.heap.objs[aid.to_u64()].payload;
+    let root_mark: u64 = vm.stack.len();
+    vm.stack.push(val_obj(aid));
     bi_json_skip_ws(mut p);
     if p.pos < p.units.len() && p.units[p.pos] == 0x5du16 {
         p.pos = p.pos + 1u64;
         p.depth = p.depth - 1u32;
+        vm.stack.truncate(root_mark);
         return .Some(val_obj(aid));
     };
     loop {
         let parsed: Option<Slot> = bi_json_parse_value(mut vm, mut p);
-        let v: Slot = match parsed { .Some(x) => x, .None => return .None };
+        let v: Slot = match parsed { .Some(x) => x, .None => { vm.stack.truncate(root_mark); return .None } };
         vm.heap.arrays[payload.to_u64()].push(v);
         bi_json_skip_ws(mut p);
         if p.pos >= p.units.len() {
             p.ok = false;
+            vm.stack.truncate(root_mark);
             return .None;
         };
         let d: u16 = p.units[p.pos];
@@ -1882,11 +1931,14 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
         if d == 0x5du16 {
             p.pos = p.pos + 1u64;
             p.depth = p.depth - 1u32;
+            vm.stack.truncate(root_mark);
             return .Some(val_obj(aid));
         };
         p.ok = false;
+        vm.stack.truncate(root_mark);
         return .None;
     };
+    vm.stack.truncate(root_mark);
     .None
 }
 
@@ -2134,6 +2186,7 @@ priv fn bi_json_parse_units_value(mut vm: Vm, move units: Vec<u16>, raise: bool)
         bi_json_skip_ws(mut st);
         if st.ok && st.pos == st.units.len() { return .Some(slot) };
     };
+    if vm.has_fatal { return .None };
     if raise {
         let full_id: u32 = str_alloc_utf16(mut vm.strs, st.units.clone());
         let full_text: str = str_get_utf8(vm.strs, full_id);
@@ -2931,7 +2984,7 @@ priv fn bi_json_a_parse_document(mut vm: Vm, move bytes: std.bytes.Bytes, raise:
 /// ASCII text is parsed straight from its bytes: one copy out of the string table replaces the
 /// per-code-unit widening, and no code unit has to be inspected twice.
 priv fn bi_json_parse_id(mut vm: Vm, id: u32, raise: bool) -> Option<Slot> {
-    if str_is_ascii_fast(vm.strs, id) {
+    if !vm.limits.has_max_objects && !vm.limits.has_max_strings && !vm.limits.has_max_heap_bytes && str_is_ascii_fast(vm.strs, id) {
         let src: std.bytes.Bytes = std.bytes.Bytes.with_capacity(str_len_utf16(vm.strs, id));
         str_push_to_bytes(vm.strs, id, mut src);
         return bi_json_a_parse_document(mut vm, src, raise);
@@ -2943,7 +2996,7 @@ priv fn bi_json_parse_id(mut vm: Vm, id: u32, raise: bool) -> Option<Slot> {
 /// JSON.parse(text, reviver): the public parser, silent on invalid JSON.
 fn bi_json_parse_str(mut vm: Vm, text: str) -> Option<Slot> {
     let d: [u8] = text;
-    if std.bytes.is_ascii(d) {
+    if !vm.limits.has_max_objects && !vm.limits.has_max_strings && !vm.limits.has_max_heap_bytes && std.bytes.is_ascii(d) {
         let src: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len);
         src.push_str(text);
         return bi_json_a_parse_document(mut vm, src, false);

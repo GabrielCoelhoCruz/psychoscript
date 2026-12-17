@@ -111,7 +111,7 @@ priv fn trt_bench(src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
         return "!thrown"
     }
     let value: Slot = vm.program_result
-    let conv: Result<str, Diagnostic> = ops_value_to_json(mut vm, value, 32u32)
+    let conv: Result<str, Diagnostic> = ops_value_to_json(mut vm, value, 256u32)
     match conv {
         .Ok(text) => text,
         .Err(_) => "!json",
@@ -145,7 +145,7 @@ test "runtime: rt_new starts idle with default budgets and a blank envelope" {
         assert !rt.has_active_vm
         assert !rt.is_session
         assert !rt.closed
-        assert rt.limits.max_value_depth == 32u32
+        assert rt.limits.max_value_depth == 256u32
         assert rt.limits.max_source_bytes == 262144u64
         assert !rt.limits.has_max_steps
         assert !rt.limits.has_timeout_ms
@@ -447,7 +447,7 @@ a.length
 """)
         assert !out.ok
         assert out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
-        assert out.error.message.contains("maxHeapBytes")
+        assert out.error.message.contains("memory limit")
     }
 }
 

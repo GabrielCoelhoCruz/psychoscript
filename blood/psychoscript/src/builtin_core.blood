@@ -1066,11 +1066,17 @@ priv fn bi_core_own_keys_vec(mut vm: Vm, s: Slot, include_non_enum: bool, includ
     if val_is_str(s) {
         let sid: u32 = val_as_id(s);
         let n: u64 = str_len_utf16(vm.strs, sid);
+        let root_mark: u64 = vm.stack.len();
         let i: u64 = 0u64;
         while i < n {
-            out.push(PropKey { key: str_from_u32(mut vm.strs, i.to_u32()), is_sym: false });
+            let k_opt: Option<u32> = vm_intern_u32_key(mut vm, i.to_u32());
+            if k_opt is .None { vm.stack.truncate(root_mark); return .None }
+            let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY };
+            vm.stack.push(val_str(k));
+            out.push(PropKey { key: k, is_sym: false });
             i = i + 1u64
         }
+        vm.stack.truncate(root_mark);
         if include_non_enum {
             out.push(PropKey { key: ATOM_LENGTH, is_sym: false })
         }
@@ -1082,6 +1088,7 @@ priv fn bi_core_own_keys_vec(mut vm: Vm, s: Slot, include_non_enum: bool, includ
         return ops_ns_keys(mut vm, oid)
     }
     let full: Vec<PropKey> = ops_own_keys_full(mut vm, oid, include_non_enum, include_syms);
+    if vm.has_fatal { return .None }
     .Some(full)
 }
 
@@ -1610,20 +1617,25 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
         if list is .Some(keys) {
             let arr: u32 = bi_core_new_array(mut vm);
+            let root_mark: u64 = vm.stack.len();
+            vm.stack.push(val_obj(arr));
             let i: u64 = 0u64;
             while i < keys.len() {
                 let k: PropKey = keys[i];
                 let v: Option<Slot> = bi_core_read_key(mut vm, src, k);
                 if v is .Some(x) {
+                    if !vm_check_obj_limit(mut vm) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
                     let pair: u32 = bi_core_new_array(mut vm);
                     bi_core_array_push(mut vm, pair, bi_core_key_slot(k));
                     bi_core_array_push(mut vm, pair, x);
                     bi_core_array_push(mut vm, arr, val_obj(pair))
                 } else {
+                    vm.stack.truncate(root_mark);
                     return SLOT_UNDEF
                 }
                 i = i + 1u64
             }
+            vm.stack.truncate(root_mark);
             return val_obj(arr)
         }
         return SLOT_UNDEF
@@ -2324,6 +2336,18 @@ priv fn bi_core_own_desc(mut vm: Vm, value: Slot, key: u32, is_sym: bool) -> Opt
     let okind: u8 = vm.heap.objs[oid.to_u64()].kind;
     if okind == KIND_ERROR && !is_sym && key == ATOM_STACK {
         vm_fix_stack(mut vm, oid);
+    }
+    if okind == KIND_TYPED_VIEW && !is_sym {
+        if str_parse_array_index(vm.strs, key) is .Some(at) {
+            let tv_p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64();
+            if tv_p < vm.heap.typed_views.len() && vm.heap.typed_views[tv_p].elem_kind != ELEM_DATA_VIEW {
+                if at.to_u64() < vm.heap.typed_views[tv_p].elem_len {
+                    if bi_typed_get_elem_mut(mut vm, oid, at.to_u64()) is .Some(v) {
+                        return .Some(bi_core_data_desc(mut vm, v, true, true, true))
+                    }
+                }
+            }
+        }
     }
     if bi_core_is_indexed(vm, oid) && !is_sym {
         if okind == KIND_ARRAY && key == ATOM_LENGTH {

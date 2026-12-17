@@ -831,9 +831,18 @@ priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host
             return diag_outcome_err(e, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
         },
     }
+    if lim.has_max_result_bytes && text.len > lim.max_result_bytes {
+        let setting: str = diag_limit_name_or(lim.names.max_result_bytes, "Limits::max_result_bytes")
+        let msg: str = "The result is ${text.len} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
+        let fail_out: OutcomeData = diag_outcome_err(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg), vm.logs.clone(), [], false, vm.metadata_json)
+        if lim.has_max_output_bytes {
+            diag_bound_output(mut fail_out, lim.max_output_bytes, true, vm.dropped_logs)
+        }
+        return fail_out
+    }
     let out: OutcomeData = diag_outcome_ok(text, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
     if lim.has_max_output_bytes {
-        diag_bound_output(mut out, lim.max_output_bytes, vm.dropped_logs)
+        diag_bound_output(mut out, lim.max_output_bytes, lim.has_max_result_bytes, vm.dropped_logs)
     }
     out
 }
@@ -1022,7 +1031,7 @@ priv fn rt_finish_session_null(mut rt: PsRuntime) -> OutcomeData needs { ps.Host
     }
     let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs.clone(), rt.active_vm.warnings.clone(), false, rt.active_vm.metadata_json)
     if rt.limits.has_max_output_bytes {
-        diag_bound_output(mut out, rt.limits.max_output_bytes, rt.active_vm.dropped_logs)
+        diag_bound_output(mut out, rt.limits.max_output_bytes, rt.limits.has_max_result_bytes, rt.active_vm.dropped_logs)
     }
     let measured: u64 = rt_measure(mut rt.active_vm)
     rt.last_heap_bytes = measured

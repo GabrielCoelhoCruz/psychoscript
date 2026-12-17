@@ -23,7 +23,13 @@ const ABI_LIMIT_MAX_SOURCE_BYTES: u32 = 32u32
 const ABI_LIMIT_SLICE_MS: u32 = 64u32
 const ABI_LIMIT_KNOWN: u32 = 127u32
 
-const ABI_DEFAULT_MAX_VALUE_DEPTH: u32 = 32u32
+const ABI_EXT_LIMIT_MAX_OBJECTS: u32 = 1u32
+const ABI_EXT_LIMIT_MAX_STRINGS: u32 = 2u32
+const ABI_EXT_LIMIT_MAX_RESULT_BYTES: u32 = 4u32
+const ABI_EXT_LIMIT_MAX_ARRAY_LENGTH: u32 = 8u32
+const ABI_EXT_LIMIT_KNOWN: u32 = 15u32
+
+const ABI_DEFAULT_MAX_VALUE_DEPTH: u32 = 256u32
 const ABI_DEFAULT_MAX_SOURCE_BYTES: u64 = 262_144u64
 
 /// Copies `min(src.len, out.len)` bytes of `src` into `out` and answers the whole length of `src`,
@@ -118,15 +124,68 @@ priv fn abi_make_limits(flags: u32, max_steps: u64, timeout_ms: u64, max_heap_by
         max_source_bytes: if has_source { max_source_bytes } else { ABI_DEFAULT_MAX_SOURCE_BYTES },
         has_max_output_bytes: has_output,
         max_output_bytes: max_output_bytes,
+        has_max_result_bytes: false,
+        max_result_bytes: 0u64,
+        has_max_objects: false,
+        max_objects: 0u64,
+        has_max_strings: false,
+        max_strings: 0u64,
         has_slice_ms: has_slice,
         slice_ms: slice_ms,
         max_array_length: DIAG_DEFAULT_MAX_ARRAY_LENGTH,
+        names: ps.limit_names_default(),
     }
 }
 
 priv fn abi_apply_limits(mut held: PsRuntime, flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> i32 needs { std.sys.Clock, std.sys.Time } {
     if (flags & ABI_LIMIT_KNOWN) != flags { return PS_ERR_ARG.to_i32() }
     let lim: VmLimits = abi_make_limits(flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms)
+    match rt_set_limits(mut held, lim) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+priv fn abi_apply_limits_ext(mut held: PsRuntime, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    if (ext_flags & ABI_EXT_LIMIT_KNOWN) != ext_flags { return PS_ERR_ARG.to_i32() }
+    let lim: VmLimits = vm_limits_copy(held.limits)
+    lim.has_max_objects = (ext_flags & ABI_EXT_LIMIT_MAX_OBJECTS) != 0u32
+    lim.max_objects = if lim.has_max_objects { max_objects } else { 0u64 }
+    lim.has_max_strings = (ext_flags & ABI_EXT_LIMIT_MAX_STRINGS) != 0u32
+    lim.max_strings = if lim.has_max_strings { max_strings } else { 0u64 }
+    lim.has_max_result_bytes = (ext_flags & ABI_EXT_LIMIT_MAX_RESULT_BYTES) != 0u32
+    lim.max_result_bytes = if lim.has_max_result_bytes { max_result_bytes } else { 0u64 }
+    if (ext_flags & ABI_EXT_LIMIT_MAX_ARRAY_LENGTH) != 0u32 {
+        lim.max_array_length = max_array_length
+    } else {
+        lim.max_array_length = DIAG_DEFAULT_MAX_ARRAY_LENGTH
+    }
+    match rt_set_limits(mut held, lim) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+priv fn abi_opt_limit_name(src: [u8]) -> Result<Option<str>, i32> {
+    if src.len == 0u64 { return .Ok(.None) }
+    match abi_text(src) {
+        .Some(s) => .Ok(.Some(s)),
+        .None => .Err(PS_ERR_ARG.to_i32()),
+    }
+}
+
+priv fn abi_apply_limit_names(mut held: PsRuntime, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    let mo: Option<str> = match abi_opt_limit_name(max_objects) { .Ok(v) => v, .Err(c) => return c }
+    let ms: Option<str> = match abi_opt_limit_name(max_strings) { .Ok(v) => v, .Err(c) => return c }
+    let mh: Option<str> = match abi_opt_limit_name(max_heap_bytes) { .Ok(v) => v, .Err(c) => return c }
+    let mr: Option<str> = match abi_opt_limit_name(max_result_bytes) { .Ok(v) => v, .Err(c) => return c }
+    let lim: VmLimits = vm_limits_copy(held.limits)
+    lim.names = ps.LimitNames {
+        max_objects: mo,
+        max_strings: ms,
+        max_heap_bytes: mh,
+        max_result_bytes: mr,
+    }
     match rt_set_limits(mut held, lim) {
         .None => 0i32,
         .Some(_) => PS_ERR_ARG.to_i32(),
@@ -336,6 +395,38 @@ fn ps_runtime_set_limits(rt: u64, flags: u32, max_steps: u64, timeout_ms: u64, m
         .None => return PS_ERR_HANDLE.to_i32(),
     }
     let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_apply_limits(mut held, flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Installs extended limits (`max_objects`, `max_strings`, `max_result_bytes`, `max_array_length`)
+/// without changing the base limits set by `ps_runtime_set_limits`.
+@export("ps_runtime_set_limits_ext")
+fn ps_runtime_set_limits_ext(rt: u64, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_apply_limits_ext(mut held, ext_flags, max_objects, max_strings, max_result_bytes, max_array_length) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Stores a >64 KiB single-call host callback reply in thread-local storage so a non-idempotent
+/// C host callback can return `-102` (`PS_CB_TLS_REPLY`) without being invoked twice.
+@export("ps_host_write_reply")
+fn ps_host_write_reply(src: [u8]) -> i64 {
+    provide { PsHostAbi } { PsHostAbi.write_reply(src) }
+}
+
+/// Sets host-facing setting names for limit stop remedies (empty slice = default; never saved in snapshots).
+@export("ps_runtime_set_limit_names")
+fn ps_runtime_set_limit_names(rt: u64, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_apply_limit_names(mut held, max_objects, max_strings, max_heap_bytes, max_result_bytes) }
     abi_finish_i32(rt, move held, code)
 }
 

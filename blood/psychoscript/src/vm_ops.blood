@@ -1030,12 +1030,14 @@ fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Secrets
         let x: f64 = val_as_num(s)
         // Zero and an integer in the i32 range print as plain decimal digits, so they are written
         // straight into the string arena: no formatter, no temporary text and no all-ASCII scan.
-        if x == 0.0 { return .Some(str_from_ascii_byte(mut vm.strs, 0x30u8)) }
+        if x == 0.0 { return vm_char_str_checked(mut vm, 0x30u16) }
         if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+            if !vm_check_str_limit(mut vm) { return .None }
+            if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, STRING_BYTES + 12u64) }
             return .Some(str_alloc_i64(mut vm.strs, x.to_i64()))
         }
         let text: str = val_f64_to_str(x)
-        return .Some(str_alloc(mut vm.strs, text))
+        return vm_str_alloc_checked(mut vm, text)
     }
     if val_is_bool(s) {
         if val_as_bool(s) { return .Some(str_intern(mut vm.strs, "true")) }
@@ -1043,22 +1045,22 @@ fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Secrets
     }
     if val_is_null(s) { return .Some(str_intern(mut vm.strs, "null")) }
     if val_is_undef(s) { return .Some(str_intern(mut vm.strs, "undefined")) }
-    if val_is_sym(s) { return .Some(str_intern(mut vm.strs, ops_sym_display(val_as_id(s)))) }
+    if val_is_sym(s) { return vm_intern_key(mut vm, ops_sym_display(val_as_id(s))) }
     if val_is_big(s) {
         let b: BigIntVal = vm.heap.bigints[val_as_id(s).to_u64()].clone()
         let text: str = big_to_str(b, 10u32)
-        return .Some(str_alloc(mut vm.strs, text))
+        return vm_str_alloc_checked(mut vm, text)
     }
     if val_is_obj(s) {
         let id: u32 = val_as_id(s)
         let kind: u8 = ops_obj_kind(vm, id)
         if ops_is_callable_kind(kind) {
             let text: str = ops_fn_text(vm, s)
-            return .Some(str_alloc(mut vm.strs, text))
+            return vm_str_alloc_checked(mut vm, text)
         }
         if ops_is_opaque_kind(kind) {
             let text: str = "[object ${ops_kind_tag(vm, kind, id)}]"
-            return .Some(str_alloc(mut vm.strs, text))
+            return vm_str_alloc_checked(mut vm, text)
         }
         let prim: Option<Slot> = ops_to_primitive(mut vm, s, HINT_STRING)
         if prim is .None { return .None }
@@ -1128,6 +1130,21 @@ fn ops_to_prop_key(mut vm: Vm, s: Slot) -> Option<PropKey> needs { ps.Host, ps.S
     if prim is .None { return .None }
     let p: Slot = if prim is .Some(x) { x } else { SLOT_UNDEF }
     if val_is_sym(p) { return .Some(PropKey { key: val_as_id(p), is_sym: true }) }
+    if val_is_num(p) {
+        let x: f64 = val_as_num(p)
+        let text: str = val_f64_to_str(x)
+        let k_opt: Option<u32> = vm_intern_key(mut vm, text)
+        if k_opt is .None { return .None }
+        let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
+        return .Some(PropKey { key: k, is_sym: false })
+    }
+    if val_is_big(p) {
+        let b: BigIntVal = vm.heap.bigints[val_as_id(p).to_u64()].clone()
+        let k_opt: Option<u32> = vm_intern_key(mut vm, big_to_str(b, 10u32))
+        if k_opt is .None { return .None }
+        let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
+        return .Some(PropKey { key: k, is_sym: false })
+    }
     let sid: Option<u32> = ops_to_string(mut vm, p)
     if sid is .None { return .None }
     let spelled: u32 = if sid is .Some(x) { x } else { ATOM_EMPTY }
@@ -1409,11 +1426,12 @@ fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Sec
                 vm_set_heap_fatal(mut vm)
                 return .None
             }
-            if gc_meter_charge(mut vm.meter, la + lb) {
+            if gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb) {
                 vm_gc_if_needed(mut vm)
                 if vm.has_fatal { return .None }
             }
         }
+        if !vm_check_str_limit(mut vm) { return .None }
         return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
     }
     // A string plus an integer in the i32 range appends its digits where the string already lives,
@@ -1424,6 +1442,13 @@ fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Sec
             let ia: u32 = val_as_id(a)
             // The digits appended are 12 bytes at most: a sign, an i32's ten digits and slack.
             if !vm.limits.has_max_heap_bytes || str_len_utf16(vm.strs, ia) + 12u64 <= vm.limits.max_heap_bytes {
+                if !vm_check_str_limit(mut vm) { return .None }
+                if vm.limits.has_max_heap_bytes {
+                    if gc_meter_charge(mut vm.meter, STRING_BYTES + 12u64) {
+                        vm_gc_if_needed(mut vm)
+                        if vm.has_fatal { return .None }
+                    }
+                }
                 let ni: i64 = if x == 0.0 { 0i64 } else { x.to_i64() }
                 return .Some(val_str(str_concat_str_i64(mut vm.strs, ia, ni)))
             }
@@ -1461,7 +1486,12 @@ fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Sec
                 vm_set_heap_fatal(mut vm)
                 return .None
             }
+            if gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb) {
+                vm_gc_if_needed(mut vm)
+                if vm.has_fatal { return .None }
+            }
         }
+        if !vm_check_str_limit(mut vm) { return .None }
         return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
     }
     let na: Option<Slot> = ops_to_numeric(mut vm, x)
@@ -2484,11 +2514,20 @@ fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, include_sy
     idxs.sort_by(|a: u32, b: u32| -> std.Ordering {
         if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
     })
+    let root_mark: u64 = vm.stack.len()
     let j: u64 = 0u64
     while j < idxs.len() {
-        out.push(PropKey { key: str_from_u32(mut vm.strs, idxs[j]), is_sym: false })
+        let k_opt: Option<u32> = vm_intern_u32_key(mut vm, idxs[j])
+        if k_opt is .None {
+            vm.stack.truncate(root_mark)
+            return out
+        }
+        let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
+        vm.stack.push(val_str(k))
+        out.push(PropKey { key: k, is_sym: false })
         j += 1u64
     }
+    vm.stack.truncate(root_mark)
     let boxed_str: bool = kind == KIND_BOXED_PRIM && val_is_str(ops_boxed_inner(vm, obj_id))
     let with_length: bool = push_length || (include_non_enum && boxed_str)
     if with_length {
@@ -2522,7 +2561,10 @@ fn ops_ns_keys(mut vm: Vm, obj_id: u32) -> Option<Vec<PropKey>> needs { ps.Host,
     if names is .Some(list) {
         let i: u64 = 0u64
         while i < list.len() {
-            out.push(PropKey { key: str_intern(mut vm.strs, list[i]), is_sym: false })
+            let k_opt: Option<u32> = vm_intern_key(mut vm, list[i])
+            if k_opt is .None { return .None }
+            let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
+            out.push(PropKey { key: k, is_sym: false })
             i += 1u64
         }
         return .Some(out)
@@ -3729,6 +3771,29 @@ fn ops_json_typed(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec
         }
         out.push_str("]}")
         return .Ok(true)
+    }
+    if view.elem_kind != ELEM_ARRAY_BUFFER && view.elem_kind != ELEM_DATA_VIEW {
+        if vm.json_boundary_mode == 1u8 {
+            let sid: u64 = view.store_id.to_u64()
+            out.push_str("{\"__ps_typed\":[")
+            out.push_u64(view.elem_kind.to_u64())
+            out.push_str(",[")
+            if sid < vm.heap.storages.len() && !vm.heap.storages[sid].detached {
+                let dlen: u64 = vm.heap.storages[sid].data.len()
+                if view.byte_offset <= dlen && view.byte_len <= dlen - view.byte_offset {
+                    let bi: u64 = 0u64
+                    while bi < view.byte_len {
+                        if bi > 0u64 { out.push_byte(',') }
+                        out.push_u64(vm.heap.storages[sid].data[view.byte_offset + bi].to_u64())
+                        bi += 1u64
+                    }
+                }
+            }
+            out.push_str("]]}")
+            return .Ok(true)
+        }
+        let tname: str = ops_typed_tag(view.elem_kind)
+        return .Err(ops_json_invalid("A ${tname} cannot cross to the host; pass text instead, e.g. `new TextDecoder().decode(bytes)` or `bytes.toBase64()`."))
     }
     out.push_byte('{')
     let i: u64 = 0u64

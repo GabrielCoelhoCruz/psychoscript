@@ -731,6 +731,39 @@ fn std_redact_bytes(hay: [u8], needles: Vec<Vec<u8>>, kept: Vec<ByteRange>) -> V
     out
 }
 
+/// Returns the length of the longest proper prefix of `needle` that is a suffix of `tail`,
+/// in O(tail.len) time via the KMP prefix function.
+///
+/// Callers guarantee `tail.len < needle.len`, so any prefix of `needle` matching a suffix of
+/// `tail` lies within `needle[0..tail.len]` and is strictly shorter than `needle`.
+priv fn std_kmp_longest_prefix_suffix(tail: [u8], needle: [u8]) -> u64 {
+    let plen: u64 = tail.len
+    if plen == 0u64 || plen >= needle.len { return 0u64 }
+    let pi: Vec<u64> = Vec.filled(plen, 0u64)
+    let k: u64 = 0u64
+    for i in 1u64..plen {
+        let nb: u8 = needle[i]
+        while k > 0u64 && needle[k] != nb {
+            k = pi[k - 1u64]
+        }
+        if needle[k] == nb {
+            k += 1u64
+        }
+        pi[i] = k
+    }
+    let matched: u64 = 0u64
+    for i in 0u64..plen {
+        let b: u8 = tail[i]
+        while matched > 0u64 && needle[matched] != b {
+            matched = pi[matched - 1u64]
+        }
+        if needle[matched] == b {
+            matched += 1u64
+        }
+    }
+    matched
+}
+
 /// Redacts a capped output buffer (e.g. 4 MiB + lookahead), trimming to `cap` while catching any
 /// secret straddling the cap boundary.
 fn std_redact_capped(hay: [u8], cap: u64, beyond_buffer: bool, needles: Vec<Vec<u8>>) -> Vec<u8> {
@@ -743,21 +776,30 @@ fn std_redact_capped(hay: [u8], cap: u64, beyond_buffer: bool, needles: Vec<Vec<
             active.push(ByteRange { start: hits[i].start, end: e })
         }
     }
-    // If truncated past lookahead, also redact any trailing partial prefix of a long needle.
+    // If truncated past lookahead, also redact any trailing partial prefix of a needle longer than
+    // the lookahead using O(N) KMP prefix matching (matching Rust `psychoscript-std/process.rs`).
     if beyond_buffer {
+        let lookahead: u64 = if hay.len > visible { hay.len - visible } else { 0u64 }
+        let has_partial: bool = false
+        let best_start: u64 = visible
         for ni in 0..needles.len() {
             let nd: [u8] = needles[ni].view_of()
-            if nd.len <= 1u64 { continue }
-            let max_pfx: u64 = if nd.len - 1u64 < visible { nd.len - 1u64 } else { visible }
-            let k: u64 = max_pfx
-            while k > 0u64 {
-                let start: u64 = visible - k
-                if std_bytes_eq(hay[start..visible], nd[0u64..k]) {
-                    active.push(ByteRange { start: start, end: visible })
-                    break
+            if nd.len <= lookahead + 1u64 { continue }
+            let max_tail: u64 = if nd.len - 1u64 < hay.len { nd.len - 1u64 } else { hay.len }
+            if max_tail <= lookahead { continue }
+            let first_possible: u64 = hay.len - max_tail
+            if has_partial && first_possible >= best_start { continue }
+            let matched: u64 = std_kmp_longest_prefix_suffix(hay[first_possible..hay.len], nd)
+            if matched > lookahead {
+                let start: u64 = hay.len - matched
+                if !has_partial || start < best_start {
+                    has_partial = true
+                    best_start = start
                 }
-                k -= 1u64
             }
+        }
+        if has_partial && best_start < visible {
+            active.push(ByteRange { start: best_start, end: visible })
         }
     }
     let merged: Vec<ByteRange> = std_sort_merge_ranges(active, true)

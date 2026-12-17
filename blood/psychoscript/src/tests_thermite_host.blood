@@ -2483,15 +2483,13 @@ test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte 
 priv layer TthWorkerEnv: std.sys.Env {
     fn var(_name: str) -> Option<str> { .None }
     fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }
 
 /// Mock worker-shareable `std.sys.Process` layer (mirrors Thermite's `WorkerProcess` in `apply_worker_host.blood`)
-/// proving `ps.run` (no stdin) ALSO compiles with zero `worker_violation` on stock Blood 0.0.2!
+/// proving `ps.run` (no stdin) ALSO compiles with zero `worker_violation` on stock Blood 0.0.4!
 priv layer TthWorkerProcess: std.sys.Process {
-    fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
-        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
-    }
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
     }

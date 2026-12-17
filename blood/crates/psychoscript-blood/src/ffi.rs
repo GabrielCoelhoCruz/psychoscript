@@ -42,6 +42,17 @@ pub const LIMIT_SLICE_MS: u32 = 64;
 /// Every bit `ps_runtime_set_limits` knows; any other bit is `PS_ERR_ARG`.
 pub const LIMIT_KNOWN: u32 = 127;
 
+/// `ps_runtime_set_limits_ext` flag: `max_objects` is set (bit 0).
+pub const EXT_LIMIT_MAX_OBJECTS: u32 = 1;
+/// `max_strings` is set (bit 1).
+pub const EXT_LIMIT_MAX_STRINGS: u32 = 2;
+/// `max_result_bytes` is set (bit 2).
+pub const EXT_LIMIT_MAX_RESULT_BYTES: u32 = 4;
+/// `max_array_length` is set (bit 3).
+pub const EXT_LIMIT_MAX_ARRAY_LENGTH: u32 = 8;
+/// Every bit `ps_runtime_set_limits_ext` knows.
+pub const EXT_LIMIT_KNOWN: u32 = 15;
+
 /// A host function that runs on the calling thread and returns its value as JSON.
 pub const HOST_FLAG_SYNC: u32 = 0;
 /// The value the callback answers is wrapped in a fulfilled `Promise`.
@@ -141,6 +152,29 @@ unsafe extern "C" {
         max_output_bytes: u64,
         max_source_bytes: u64,
         slice_ms: u64,
+    ) -> i32;
+
+    /// Installs extended limits (`max_objects`, `max_strings`, `max_result_bytes`, `max_array_length`).
+    pub fn ps_runtime_set_limits_ext(
+        rt: u64,
+        ext_flags: u32,
+        max_objects: u64,
+        max_strings: u64,
+        max_result_bytes: u64,
+        max_array_length: u64,
+    ) -> i32;
+
+    /// Sets host-facing setting names for limit stop remedies (empty slice = default; never saved in snapshots).
+    pub fn ps_runtime_set_limit_names(
+        rt: u64,
+        max_objects_ptr: *const u8,
+        max_objects_len: usize,
+        max_strings_ptr: *const u8,
+        max_strings_len: usize,
+        max_heap_bytes_ptr: *const u8,
+        max_heap_bytes_len: usize,
+        max_result_bytes_ptr: *const u8,
+        max_result_bytes_len: usize,
     ) -> i32;
 
     /// Sets how host calls translate program functions (0..=3) and promises (0..=1).

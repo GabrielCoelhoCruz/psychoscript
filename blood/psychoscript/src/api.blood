@@ -289,6 +289,13 @@ struct ps.Limits {
     max_array_length: Option<u64>
     max_source_bytes: Option<u64>
     max_value_depth: Option<u64>
+    max_heap_bytes: Option<u64> = .None
+    max_output_bytes: Option<u64> = .None
+    max_steps: Option<u64> = .None
+    max_objects: Option<u64> = .None
+    max_strings: Option<u64> = .None
+    max_result_bytes: Option<u64> = .None
+    names: Option<ps.LimitNames> = .None
 }
 
 struct ps.Std {
@@ -698,7 +705,7 @@ fn api_origin_from_slot(vm: Vm, s: Slot) -> Option<ps.Origin> {
     let p: u64 = vm.heap.objs[oid].payload.to_u64()
     if p >= vm.heap.labeled.len() || vm.heap.labeled[p].kind != LBL_KIND_FROM { return .None }
     let op: str = vm.heap.labeled[p].op.clone()
-    let cap_d: u32 = if vm.limits.max_value_depth < 64u32 { vm.limits.max_value_depth } else { 64u32 }
+    let cap_d: u32 = vm.limits.max_value_depth
     let budget: u64 = LBL_COPY_BYTES
     let visited: Vec<u32> = []
     let ni: u64 = vm.heap.labeled[p].inputs.len()
@@ -740,9 +747,15 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             if utf16.len() > 0u64 {
                 let units: Vec<u16> = []
                 for i in 0..utf16.len() { units.push(utf16[i]) }
-                val_str(str_alloc_utf16(mut vm.strs, move units))
+                match vm_str_utf16_checked(mut vm, move units) {
+                    .Some(sid) => val_str(sid),
+                    .None => SLOT_UNDEF,
+                }
             } else {
-                val_str(str_alloc(mut vm.strs, value))
+                match vm_str_alloc_checked(mut vm, value) {
+                    .Some(sid) => val_str(sid),
+                    .None => SLOT_UNDEF,
+                }
             }
         }
         ps.Value.Bytes { data } => {
@@ -751,6 +764,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             std_make_uint8_array(mut vm, move bytes)
         }
         ps.Value.Array { items } => {
+            if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
             let aid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
             let p: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
             for i in 0..items.len() {
@@ -761,10 +775,11 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             val_obj(aid)
         }
         ps.Value.Object { keys, values } => {
+            if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
             let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
             let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0..n {
-                let k: u32 = str_intern(mut vm.strs, keys[i])
+                let k: u32 = match vm_intern_key(mut vm, keys[i]) { .Some(v) => v, .None => return SLOT_UNDEF }
                 let vv: Slot = api_value_to_slot_rec(mut vm, values[i].clone(), origin_label, depth + 1u32)
                 if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
                 obj_define_prop(mut vm.heap, oid, k, false, vv, PROP_DEFAULT)
@@ -846,6 +861,33 @@ priv fn api_vm_limits_from_ps(lim: ps.Limits) -> VmLimits {
     }
     if lim.max_value_depth is .Some(d) {
         out.max_value_depth = if d > 256u64 { 256u32 } else { d.to_u32() }
+    }
+    if lim.max_heap_bytes is .Some(n) {
+        out.has_max_heap_bytes = true
+        out.max_heap_bytes = n
+    }
+    if lim.max_output_bytes is .Some(n) {
+        out.has_max_output_bytes = true
+        out.max_output_bytes = n
+    }
+    if lim.max_steps is .Some(n) {
+        out.has_max_steps = true
+        out.max_steps = n
+    }
+    if lim.max_objects is .Some(n) {
+        out.has_max_objects = true
+        out.max_objects = n
+    }
+    if lim.max_strings is .Some(n) {
+        out.has_max_strings = true
+        out.max_strings = n
+    }
+    if lim.max_result_bytes is .Some(n) {
+        out.has_max_result_bytes = true
+        out.max_result_bytes = n
+    }
+    if lim.names is .Some(ns) {
+        out.names = diag_limit_names_clone(ns)
     }
     out
 }
@@ -1239,6 +1281,28 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
             return ps.Outcome {
                 result: ps.RunResult.Failed { error: api_run_error_from_diag(ref_err) },
                 logs: vm.logs.clone(),
+            }
+        }
+    }
+    if lim.has_max_result_bytes {
+        match ops_value_to_json(mut vm, result_slot, lim.max_value_depth) {
+            .Ok(jtext) => {
+                if jtext.len > lim.max_result_bytes {
+                    let setting: str = diag_limit_name_or(lim.names.max_result_bytes, "Limits::max_result_bytes")
+                    let msg: str = "The result is ${jtext.len} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed {
+                            error: api_run_error_from_diag(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg)),
+                        },
+                        logs: vm.logs.clone(),
+                    }
+                }
+            }
+            .Err(je) => {
+                return ps.Outcome {
+                    result: ps.RunResult.Failed { error: api_run_error_from_diag(je) },
+                    logs: vm.logs.clone(),
+                }
             }
         }
     }

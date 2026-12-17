@@ -135,7 +135,8 @@ int64_t ps_c_invoke_module(
 static _Thread_local uint8_t *g_ps_tls_reply = NULL;
 static _Thread_local size_t g_ps_tls_reply_len = 0;
 
-int64_t ps_host_write_reply(const uint8_t *ptr, size_t len) {
+__attribute__((visibility("hidden")))
+int64_t ps_c_write_reply(const uint8_t *ptr, size_t len) {
     free(g_ps_tls_reply);
     g_ps_tls_reply = NULL;
     g_ps_tls_reply_len = 0;

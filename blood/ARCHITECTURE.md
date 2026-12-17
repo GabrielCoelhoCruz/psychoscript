@@ -493,7 +493,7 @@ struct Limits {
     max_output_bytes: u64
     has_max_heap_bytes: bool
     max_heap_bytes: u64
-    max_value_depth: u32         // default 32, max 256
+    max_value_depth: u32         // default 256, max 256
     max_source_bytes: u64        // default 262144 (256 KiB)
     has_slice_ms: bool
     slice_ms: u64

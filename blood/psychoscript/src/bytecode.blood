@@ -39,6 +39,8 @@ struct FuncProto {
     nlocals: u32 = 0u32
     /// Slot that receives the rest array, or `BC_NO_REST` when the function has no rest parameter.
     rest_slot: i32 = BC_NO_REST
+    /// Source byte offset of the `...rest` parameter when `rest_slot != BC_NO_REST`.
+    rest_pos: u32 = 0u32
     has_arguments: bool = false
     is_async: bool = false
     is_generator: bool = false

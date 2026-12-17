@@ -426,7 +426,7 @@ priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.O
         }
         spec.limits.timeout_ms = .Some(25u64)
         spec.limits.max_source_bytes = .Some(65536u64)
-        spec.limits.max_value_depth = .Some(32u64)
+        spec.limits.max_value_depth = .Some(256u64)
         spec.limits.max_array_length = .Some(4096u64)
         let code: str = ps_fuzz_gen_hostile_js(seed)
         let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "<fuzz>", code: code })

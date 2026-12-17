@@ -99,8 +99,10 @@ fn bi_web_arg(args: Vec<Slot>, i: u64) -> Slot {
 
 // A str slot for text.
 fn bi_web_str_slot(mut vm: Vm, text: str) -> Slot {
-    let id: u32 = str_intern(mut vm.strs, text)
-    val_str(id)
+    match vm_intern_key(mut vm, text) {
+        .Some(id) => val_str(id),
+        .None => SLOT_UNDEF,
+    }
 }
 
 // ToString of s into owned text; None when the conversion threw.
@@ -884,14 +886,17 @@ fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Op
         .None => return .None,
     }
     if (flags & BI_RE_FLAG_Y) != 0u8 && first.lo != start_byte { return .None }
+    if !vm_check_obj_limit(mut vm) { return .None }
     let arr: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(arr))
     let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
     let i: u64 = 0u64
     while i < caps.len() {
         match caps[i] {
             .Some(sp) => {
                 let text: str = hay[sp.lo..sp.hi].clone()
-                let sid: u32 = str_intern(mut vm.strs, text)
+                let sid: u32 = match vm_str_alloc_checked(mut vm, text) { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return .None } }
                 vm.heap.arrays[ap].push(val_str(sid))
             },
             .None => {
@@ -910,12 +915,12 @@ fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Op
     while g < names.len {
         let name: str = names[g]
         if name.len > 0u64 {
-            let key: u32 = str_intern(mut vm.strs, name)
+            let key: u32 = match vm_intern_key(mut vm, name) { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return .None } }
             let gv: Slot = if g + 1u64 < caps.len() {
                 match caps[g + 1u64] {
                     .Some(sp) => {
                         let text: str = hay[sp.lo..sp.hi].clone()
-                        let sid: u32 = str_intern(mut vm.strs, text)
+                        let sid: u32 = match vm_str_alloc_checked(mut vm, text) { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return .None } }
                         val_str(sid)
                     },
                     .None => SLOT_UNDEF,
@@ -981,6 +986,7 @@ fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Op
         }
         obj_define_prop(mut vm.heap, arr, ATOM_INDICES, false, val_obj(indices), PROP_DEFAULT)
     }
+    vm.stack.truncate(root_mark)
     .Some(BiReMatch { value: val_obj(arr), start: start_units, end: end_units })
 }
 
@@ -994,6 +1000,7 @@ fn bi_re_exec_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Opt
             return .None
         }
     }
+    if vm.has_fatal { return .None }
     match got {
         .Some(v) => .Some(v.value),
         .None => .Some(SLOT_NULL),
@@ -1062,6 +1069,7 @@ fn bi_re_proto_exec(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want_test: bool
             return SLOT_UNDEF
         }
     }
+    if vm.has_fatal { return SLOT_UNDEF }
     if got is .None {
         if tracking { bi_re_set_last(mut vm, this_val, 0.0f64) }
         if want_test { return SLOT_FALSE }
@@ -3116,18 +3124,21 @@ fn bi_web_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     let target: Slot = bi_web_arg(args, 0u64)
     if !val_is_obj(target) {
-        vm_throw_type(mut vm, "crypto.getRandomValues expects an integer TypedArray")
+        let desc: str = ops_describe(vm, target)
+        vm_throw_type(mut vm, "crypto.getRandomValues expects a Uint8Array, received ${desc}.")
         return SLOT_UNDEF
     }
     let oid: u32 = val_as_id(target)
     let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, oid)
     if view_opt is .None {
-        vm_throw_type(mut vm, "crypto.getRandomValues expects an integer TypedArray")
+        let desc: str = ops_describe(vm, target)
+        vm_throw_type(mut vm, "crypto.getRandomValues expects a Uint8Array, received ${desc}.")
         return SLOT_UNDEF
     }
     let view: TypedViewObj = if view_opt is .Some(v) { v } else { return SLOT_UNDEF }
     if view.elem_kind == ELEM_F32 || view.elem_kind == ELEM_F64 || view.elem_kind == ELEM_F16 || view.elem_kind == ELEM_DATA_VIEW || view.elem_kind == ELEM_ARRAY_BUFFER {
-        vm_throw_type(mut vm, "crypto.getRandomValues expects an integer TypedArray")
+        let desc: str = ops_describe(vm, target)
+        vm_throw_type(mut vm, "crypto.getRandomValues expects an integer typed array, received ${desc}.")
         return SLOT_UNDEF
     }
     if view.byte_len > 65536u64 {

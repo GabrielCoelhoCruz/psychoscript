@@ -37,6 +37,21 @@ const DIAG_TRUNCATED: u8 = 8u8
 /// A host function failed; `host_kind` names the host's own category.
 const DIAG_HOST: u8 = 9u8
 
+/// The run held `max_objects` live objects and needed another.
+const DIAG_OBJECT_LIMIT_EXCEEDED: u8 = 10u8
+
+/// The run held `max_strings` live strings and needed another.
+const DIAG_STRING_LIMIT_EXCEEDED: u8 = 11u8
+
+/// The run's result is more JSON than `max_result_bytes`.
+const DIAG_RESULT_LIMIT_EXCEEDED: u8 = 12u8
+
+/// What one object counts toward `max_heap_bytes` in the size model, matching `gc.blood`.
+pub const OBJECT_BYTES: u64 = 64u64
+
+/// What one string counts toward `max_heap_bytes` in the size model, matching `gc.blood`.
+pub const STRING_BYTES: u64 = 16u64
+
 /// One failure or warning. `host_kind` is read only for `DIAG_HOST`. `line`/`col` are only
 /// meaningful when `has_loc` is true; an unlocated diagnostic reports the program's start, 1:1.
 struct Diagnostic {
@@ -49,9 +64,63 @@ struct Diagnostic {
     suggestions: Vec<str>
 }
 
-/// Default and ceiling for `VmLimits.max_array_length`.
+/// Default and ceiling for `VmLimits.max_array_length`, and ceiling for `max_objects`/`max_strings`.
 const DIAG_DEFAULT_MAX_ARRAY_LENGTH: u64 = 10_000_000u64
 const DIAG_MAX_ALLOWED_ARRAY_LENGTH: u64 = 1_073_741_824u64
+const DIAG_LIMIT_CEILING: u64 = 4_294_901_759u64
+
+/// What the embedder calls the settings behind `Limits`: a limit stop's message names the setting
+/// that raises it. Blank/whitespace-only names are ignored. Never saved in snapshots.
+struct ps.LimitNames {
+    max_objects: Option<str> = .None
+    max_strings: Option<str> = .None
+    max_heap_bytes: Option<str> = .None
+    max_result_bytes: Option<str> = .None
+}
+
+fn ps.limit_names_default() -> ps.LimitNames {
+    ps.LimitNames {
+        max_objects: .None,
+        max_strings: .None,
+        max_heap_bytes: .None,
+        max_result_bytes: .None,
+    }
+}
+
+fn diag_limit_names_clone(n: ps.LimitNames) -> ps.LimitNames {
+    ps.LimitNames {
+        max_objects: match n.max_objects { .Some(s) => .Some(s.clone()), .None => .None },
+        max_strings: match n.max_strings { .Some(s) => .Some(s.clone()), .None => .None },
+        max_heap_bytes: match n.max_heap_bytes { .Some(s) => .Some(s.clone()), .None => .None },
+        max_result_bytes: match n.max_result_bytes { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+priv fn diag_is_blank_str(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn diag_limit_name_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => if diag_is_blank_str(s) { .None } else { .Some(s.clone()) },
+        .None => .None,
+    }
+}
+
+fn diag_limit_name_or(opt: Option<str>, fallback: str) -> str {
+    match diag_limit_name_opt(opt) {
+        .Some(s) => s,
+        .None => fallback.clone(),
+    }
+}
 
 /// The budgets one run may spend. Each `has_*` says whether its limit applies; `max_value_depth`,
 /// `max_source_bytes` and `max_array_length` always do.
@@ -60,8 +129,14 @@ struct VmLimits {
     timeout_ms: u64
     has_max_output_bytes: bool
     max_output_bytes: u64
+    has_max_result_bytes: bool
+    max_result_bytes: u64
     has_max_heap_bytes: bool
     max_heap_bytes: u64
+    has_max_objects: bool
+    max_objects: u64
+    has_max_strings: bool
+    max_strings: u64
     max_value_depth: u32
     max_source_bytes: u64
     has_slice_ms: bool
@@ -69,6 +144,7 @@ struct VmLimits {
     has_max_steps: bool
     max_steps: u64
     max_array_length: u64
+    names: ps.LimitNames
 }
 
 /// How a host call receives a program function or promise: `functions_mode` is 0 error, 1 drop,
@@ -156,10 +232,13 @@ fn diag_kind_name(d: Diagnostic) -> str {
     if d.kind == DIAG_STEP_EXCEEDED { return "StepExceeded" }
     if d.kind == DIAG_EXECUTION_FAILURE { return "ExecutionFailure" }
     if d.kind == DIAG_TRUNCATED { return "Truncated" }
+    if d.kind == DIAG_OBJECT_LIMIT_EXCEEDED { return "ObjectLimitExceeded" }
+    if d.kind == DIAG_STRING_LIMIT_EXCEEDED { return "StringLimitExceeded" }
+    if d.kind == DIAG_RESULT_LIMIT_EXCEEDED { return "ResultLimitExceeded" }
     d.host_kind.clone()
 }
 
-/// No budget: every `has_*` is false, `max_value_depth` is 32, `max_source_bytes` 256 KiB,
+/// No budget: every `has_*` is false, `max_value_depth` is 256, `max_source_bytes` 256 KiB,
 /// and `max_array_length` 10,000,000.
 fn diag_limits_default() -> VmLimits {
     VmLimits {
@@ -167,15 +246,22 @@ fn diag_limits_default() -> VmLimits {
         timeout_ms: 0u64,
         has_max_output_bytes: false,
         max_output_bytes: 0u64,
+        has_max_result_bytes: false,
+        max_result_bytes: 0u64,
         has_max_heap_bytes: false,
         max_heap_bytes: 0u64,
-        max_value_depth: 32u32,
+        has_max_objects: false,
+        max_objects: 0u64,
+        has_max_strings: false,
+        max_strings: 0u64,
+        max_value_depth: 256u32,
         max_source_bytes: 262144u64,
         has_slice_ms: false,
         slice_ms: 0u64,
         has_max_steps: false,
         max_steps: 0u64,
         max_array_length: DIAG_DEFAULT_MAX_ARRAY_LENGTH,
+        names: ps.limit_names_default(),
     }
 }
 
@@ -196,6 +282,15 @@ fn diag_limits_validate(lim: VmLimits) -> Option<str> {
     }
     if lim.has_max_steps && lim.max_steps < 1u64 {
         return .Some("maxSteps must be a safe integer greater than or equal to 1.")
+    }
+    if lim.has_max_result_bytes && lim.max_result_bytes < 1u64 {
+        return .Some("max_result_bytes must be at least 1.")
+    }
+    if lim.has_max_objects && (lim.max_objects < 1u64 || lim.max_objects > DIAG_LIMIT_CEILING) {
+        return .Some("max_objects must be from 1 to 4294901759.")
+    }
+    if lim.has_max_strings && (lim.max_strings < 1u64 || lim.max_strings > DIAG_LIMIT_CEILING) {
+        return .Some("max_strings must be from 1 to 4294901759.")
     }
     if lim.has_slice_ms && lim.slice_ms < 1u64 {
         return .Some("sliceMs must be a safe integer greater than or equal to 1.")
@@ -334,9 +429,9 @@ fn diag_line_col_indexed(source: str, line_starts: Vec<u32>, offset: u32) -> (u3
 /// budget and ends with a `Truncated` warning, and logs share what the value left over and end
 /// with `[logs truncated: showing K of T lines]` where `T` counts `dropped_logs` too. Nothing
 /// changes when everything fits.
-fn diag_bound_output(mut out: OutcomeData, max_bytes: u64, dropped_logs: u64) {
-    let value_bytes: u64 = if out.ok { out.value_json.len } else { 0u64 }
-    let value_cut: bool = value_bytes > max_bytes
+fn diag_bound_output(mut out: OutcomeData, max_bytes: u64, separate_result: bool, dropped_logs: u64) {
+    let value_bytes: u64 = if !separate_result && out.ok { out.value_json.len } else { 0u64 }
+    let value_cut: bool = !separate_result && value_bytes > max_bytes
     let kept_warnings: Vec<Diagnostic> = []
     let warnings_kept: u64 = out.warnings.len()
     if out.ok {
@@ -505,9 +600,9 @@ priv fn diag_push_diag_fields(mut b: std.bytes.Bytes, d: Diagnostic) {
     b.push_str(",\"message\":")
     diag_push_json_str(mut b, d.message)
     b.push_str(",\"line\":")
-    b.push_u64(d.line.to_u64())
+    b.push_u64(if d.has_loc { d.line.to_u64() } else { 0u64 })
     b.push_str(",\"col\":")
-    b.push_u64(d.col.to_u64())
+    b.push_u64(if d.has_loc { d.col.to_u64() } else { 0u64 })
     if d.suggestions.len() > 0 {
         b.push_str(",\"suggestions\":[")
         let i: u64 = 0

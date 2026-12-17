@@ -1005,6 +1005,18 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_u64(vm.carried_active_us)
     b.push_str(",\"slice_us\":")
     b.push_u64(vm.carried_slice_us)
+    if vm.limits.has_max_result_bytes {
+        b.push_str(",\"maxResultBytes\":")
+        b.push_u64(vm.limits.max_result_bytes)
+    }
+    if vm.limits.has_max_objects {
+        b.push_str(",\"maxObjects\":")
+        b.push_u64(vm.limits.max_objects)
+    }
+    if vm.limits.has_max_strings {
+        b.push_str(",\"maxStrings\":")
+        b.push_u64(vm.limits.max_strings)
+    }
     if vm.labels.live {
         b.push_str(",\"labels\":")
         snap_w_labels(mut b, vm.labels)
@@ -1915,6 +1927,30 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     }
     if snap_r_key_opt(mut r, "slice_us") {
         slice_us = snap_clamp_elapsed(snap_r_uint(mut r))
+    }
+    if snap_r_key_opt(mut r, "maxResultBytes") {
+        let rb: u64 = snap_r_uint(mut r)
+        if !r.ok || rb == 0u64 {
+            return .Some("Invalid snapshot: the result limit is out of range.")
+        }
+        vm.limits.has_max_result_bytes = true
+        vm.limits.max_result_bytes = rb
+    }
+    if snap_r_key_opt(mut r, "maxObjects") {
+        let mo: u64 = snap_r_uint(mut r)
+        if !r.ok || mo == 0u64 || mo > DIAG_LIMIT_CEILING {
+            return .Some("Invalid snapshot: the live object limit is out of range.")
+        }
+        vm.limits.has_max_objects = true
+        vm.limits.max_objects = mo
+    }
+    if snap_r_key_opt(mut r, "maxStrings") {
+        let ms: u64 = snap_r_uint(mut r)
+        if !r.ok || ms == 0u64 || ms > DIAG_LIMIT_CEILING {
+            return .Some("Invalid snapshot: the live string limit is out of range.")
+        }
+        vm.limits.has_max_strings = true
+        vm.limits.max_strings = ms
     }
     let has_labels_sec: bool = false
     let lbl_err: Option<str> = .None
@@ -3552,16 +3588,27 @@ priv fn snap_r_labels(mut r: SnapReader, mut vm: Vm) -> Option<str> {
     .None
 }
 
+priv fn snap_str_alive(vm: Vm, sid: u32) -> bool {
+    let at: u64 = sid.to_u64()
+    at < vm.strs.entries.len() && vm.strs.entries[at].alive
+}
+
+priv fn snap_obj_is_kind(vm: Vm, id: u32, want: u8) -> bool {
+    let at: u64 = id.to_u64()
+    at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == want
+}
+
 priv fn snap_slot_ok(vm: Vm, s: Slot) -> bool {
     if val_is_lbl(s) {
         let oid: u64 = val_as_id(s).to_u64()
-        return oid < vm.heap.objs.len() && vm.heap.objs[oid].kind == KIND_LABELED
+        return oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind == KIND_LABELED
     }
     if val_is_obj(s) {
-        return val_as_id(s).to_u64() < vm.heap.objs.len()
+        let oid: u64 = val_as_id(s).to_u64()
+        return oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind != KIND_LABELED
     }
     if val_is_str(s) {
-        return val_as_id(s).to_u64() < vm.strs.entries.len()
+        return snap_str_alive(vm, val_as_id(s))
     }
     if val_is_big(s) {
         return val_as_id(s).to_u64() < vm.heap.bigints.len()
@@ -3596,15 +3643,22 @@ priv fn snap_upvals_ok(vm: Vm, v: Vec<u32>) -> bool {
     true
 }
 
-/// Whether every property of `v` is valid: a data property's value must be a valid slot, and an
-/// accessor property's payload must name a restored `AccessorObj`.
+/// Whether every property of `v` is valid: string keys must be live, data values must be valid
+/// slots, and accessors must name a restored `AccessorObj` with valid get/set slots.
 priv fn snap_props_ok(vm: Vm, v: Vec<Prop>) -> bool {
     let n: u64 = v.len()
     let i: u64 = 0u64
     while i < n {
         let p: Prop = v[i]
+        if !p.is_sym && !snap_str_alive(vm, p.key) {
+            return false
+        }
         if (p.flags & PROP_ACCESSOR) != 0u8 {
-            if val_as_id(p.val).to_u64() >= vm.heap.accessors.len() {
+            let aid: u64 = val_as_id(p.val).to_u64()
+            if aid >= vm.heap.accessors.len() {
+                return false
+            }
+            if !snap_slot_ok(vm, vm.heap.accessors[aid].get) || !snap_slot_ok(vm, vm.heap.accessors[aid].set) {
                 return false
             }
         } else if !snap_slot_ok(vm, p.val) {
@@ -3615,8 +3669,33 @@ priv fn snap_props_ok(vm: Vm, v: Vec<Prop>) -> bool {
     true
 }
 
-/// Whether a saved frame's slots and captured cells are all valid.
+/// Whether a saved frame's proto, pc, handlers, slots, args_obj, and captured cells are all valid.
 priv fn snap_saved_ok(vm: Vm, f: SavedFrame) -> bool {
+    let pid: u64 = f.proto_id.to_u64()
+    if pid >= vm.program.protos.len() {
+        return false
+    }
+    let code_len: u64 = vm.program.protos[pid].code.len()
+    if f.pc.to_u64() > code_len {
+        return false
+    }
+    let cap_n: u64 = vm.program.protos[pid].captures.len()
+    if f.upvals.len() != 0u64 && f.upvals.len() != cap_n {
+        return false
+    }
+    if !snap_obj_ref_ok(vm, f.args_obj) {
+        return false
+    }
+    let total_slots: u64 = f.locals.len() + f.stack.len()
+    let hn: u64 = f.handlers.len()
+    let hi: u64 = 0u64
+    while hi < hn {
+        let h: Handler = f.handlers[hi]
+        if h.pc.to_u64() > code_len || h.sp.to_u64() > total_slots {
+            return false
+        }
+        hi += 1u64
+    }
     if !snap_slots_ok(vm, f.locals) {
         return false
     }
@@ -3635,7 +3714,7 @@ priv fn snap_saved_ok(vm: Vm, f: SavedFrame) -> bool {
     snap_upvals_ok(vm, f.upvals)
 }
 
-/// Whether `id` is a usable object reference: `-1` (none), or a live object in the arena.
+/// Whether `id` is a usable non-labeled object reference: `-1` (none), or a live non-labeled object.
 priv fn snap_obj_ref_ok(vm: Vm, id: i32) -> bool {
     if id == -1i32 {
         return true
@@ -3647,7 +3726,7 @@ priv fn snap_obj_ref_ok(vm: Vm, id: i32) -> bool {
     if at >= vm.heap.objs.len() {
         return false
     }
-    vm.heap.objs[at].alive
+    vm.heap.objs[at].alive && vm.heap.objs[at].kind != KIND_LABELED
 }
 
 /// Whether a restored typed view stays inside its storage.
@@ -3712,10 +3791,34 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
         if p >= vm.heap.maps.len() {
             return false
         }
-        return snap_omap_ok(vm, vm.heap.maps[p])
+        if !snap_omap_ok(vm, vm.heap.maps[p]) {
+            return false
+        }
+        if kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+            let en: u64 = vm.heap.maps[p].entries.len()
+            let ei: u64 = 0u64
+            while ei < en {
+                let e: MapEntry = vm.heap.maps[p].entries[ei]
+                if e.alive && val_is_obj(e.key) {
+                    let kid: u64 = val_as_id(e.key).to_u64()
+                    if kid < vm.heap.objs.len() && vm.heap.objs[kid].kind == KIND_NAMESPACE {
+                        return false
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        return true
     }
     if kind == KIND_CLOSURE {
         if p >= vm.heap.closures.len() {
+            return false
+        }
+        let cpid: u64 = vm.heap.closures[p].proto_id.to_u64()
+        if cpid >= vm.program.protos.len() {
+            return false
+        }
+        if vm.heap.closures[p].upvals.len() != vm.program.protos[cpid].captures.len() {
             return false
         }
         if !snap_slot_ok(vm, vm.heap.closures[p].bound_this) {
@@ -3754,10 +3857,7 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
         let n: u64 = vm.heap.promises[p].reactions.len()
         let i: u64 = 0u64
         while i < n {
-            if !snap_slot_ok(vm, vm.heap.promises[p].reactions[i].on_fulfill) {
-                return false
-            }
-            if !snap_slot_ok(vm, vm.heap.promises[p].reactions[i].on_reject) {
+            if !snap_reaction_ok(vm, vm.heap.promises[p].reactions[i]) {
                 return false
             }
             i += 1u64
@@ -3766,6 +3866,12 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
     }
     if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
         if p >= vm.heap.generators.len() {
+            return false
+        }
+        if vm.heap.generators[p].state > GEN_AWAITING_RETURN {
+            return false
+        }
+        if vm.heap.generators[p].is_async != (kind == KIND_ASYNC_GENERATOR) {
             return false
         }
         if !snap_saved_ok(vm, vm.heap.generators[p].saved) {
@@ -3780,6 +3886,9 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
             if !snap_slot_ok(vm, vm.heap.generators[p].queue[i].arg) {
                 return false
             }
+            if !snap_obj_is_kind(vm, vm.heap.generators[p].queue[i].promise_id, KIND_PROMISE) {
+                return false
+            }
             i += 1u64
         }
         return true
@@ -3788,7 +3897,16 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
         if p >= vm.heap.combinators.len() {
             return false
         }
+        if !snap_obj_is_kind(vm, vm.heap.combinators[p].promise_id, KIND_PROMISE) {
+            return false
+        }
+        if vm.heap.combinators[p].remaining.to_u64() > vm.heap.combinators[p].results.len() {
+            return false
+        }
         return snap_slots_ok(vm, vm.heap.combinators[p].results)
+    }
+    if kind == KIND_NAMESPACE {
+        return p < vm.heap.namespaces.len()
     }
     if kind == KIND_ITER {
         if p >= vm.heap.iters.len() {
@@ -3891,12 +4009,131 @@ priv fn snap_proto_acyclic(vm: Vm) -> bool {
     true
 }
 
+/// Validates one promise reaction (both on a `KIND_PROMISE` and inside a queued `JOB_REACTION`).
+priv fn snap_reaction_ok(vm: Vm, rx: Reaction) -> bool {
+    if !snap_slot_ok(vm, rx.on_fulfill) || !snap_slot_ok(vm, rx.on_reject) {
+        return false
+    }
+    if rx.child_promise >= 0i32 && !snap_obj_is_kind(vm, rx.child_promise.to_u32(), KIND_PROMISE) {
+        return false
+    }
+    if rx.kind == REACT_AWAIT {
+        return rx.aux_id.to_u64() < vm.coroutines.len()
+    }
+    if rx.kind == REACT_AWAIT_GEN || rx.kind == REACT_GEN_RETURN {
+        return snap_obj_is_kind(vm, rx.aux_id, KIND_ASYNC_GENERATOR)
+    }
+    if rx.kind == REACT_COMB_ALL || rx.kind == REACT_COMB_SETTLED || rx.kind == REACT_COMB_ANY || rx.kind == REACT_COMB_RACE {
+        let cid: u64 = rx.aux_id.to_u64()
+        if cid >= vm.heap.combinators.len() {
+            return false
+        }
+        if !snap_obj_is_kind(vm, vm.heap.combinators[cid].promise_id, KIND_PROMISE) {
+            return false
+        }
+        if rx.kind != REACT_COMB_RACE {
+            let rlen: u64 = vm.heap.combinators[cid].results.len()
+            if rx.aux_idx.to_u64() >= rlen {
+                return false
+            }
+            if vm.heap.combinators[cid].remaining.to_u64() > rlen {
+                return false
+            }
+            if !vm.heap.combinators[cid].done && vm.heap.combinators[cid].remaining == 0u32 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether every live `KIND_BOUND` target chain terminates without a cycle (unwrapping `KIND_LABELED`).
+priv fn snap_bound_acyclic(vm: Vm) -> bool {
+    let n: u64 = vm.heap.objs.len()
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let i: u64 = 0u64
+    while i < n {
+        if !vm.heap.objs[i].alive || vm.heap.objs[i].kind != KIND_BOUND || state[i] != 0u8 {
+            i += 1u64
+            continue
+        }
+        let path: Vec<u32> = []
+        let cur: u64 = i
+        let hops: u64 = 0u64
+        while hops <= n {
+            if cur >= n || !vm.heap.objs[cur].alive || vm.heap.objs[cur].kind != KIND_BOUND {
+                break
+            }
+            let st: u8 = state[cur]
+            if st == 2u8 { break }
+            if st == 1u8 { return false }
+            state[cur] = 1u8
+            path.push(cur.to_u32())
+            let bp: u64 = vm.heap.objs[cur].payload.to_u64()
+            if bp >= vm.heap.bounds.len() { break }
+            let tgt: Slot = vm.heap.bounds[bp].target
+            let lhops: u64 = 0u64
+            while val_is_lbl(tgt) && lhops <= n {
+                let lid: u64 = val_as_id(tgt).to_u64()
+                if lid >= n || !vm.heap.objs[lid].alive || vm.heap.objs[lid].kind != KIND_LABELED {
+                    break
+                }
+                let lp: u64 = vm.heap.objs[lid].payload.to_u64()
+                if lp >= vm.heap.labeled.len() { break }
+                tgt = vm.heap.labeled[lp].inner
+                lhops += 1u64
+            }
+            if !val_is_obj(tgt) { break }
+            cur = val_as_id(tgt).to_u64()
+            hops += 1u64
+        }
+        let pn: u64 = path.len()
+        for k in 0u64..pn { state[path[k].to_u64()] = 2u8 }
+        i += 1u64
+    }
+    true
+}
+
+/// Verifies every built-in prototype id on `vm.protos` is a live non-labeled heap object.
+priv fn snap_protos_ok(vm: Vm) -> bool {
+    let p: BuiltinProtos = vm.protos
+    if !snap_obj_ref_ok(vm, p.object_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.function_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.array_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.string_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.number_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.boolean_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.symbol_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.bigint_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.error_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.promise_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.gen_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.async_gen_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.map_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.set_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.weakmap_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.weakset_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.regexp_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.date_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.array_buffer_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.typed_array_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.data_view_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.url_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.search_params_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.headers_proto.to_i32()) { return false }
+    true
+}
+
 /// Validates everything the restore assembled.
 ///
-/// Parsing only proves the payload was well formed. This proves every slot, prototype link and typed
-/// view inside it names something the restored heaps actually hold, so no code that runs afterwards
-/// can index an arena with an id the payload invented.
+/// Parsing only proves the payload was well formed. This proves every slot, prototype link,
+/// bound-function chain, combinator reaction, generator invariant and typed view inside it names
+/// something the restored heaps actually hold, so no code that runs afterwards can index an arena
+/// with an id the payload invented.
 priv fn snap_validate_restored(vm: Vm) -> Option<str> {
+    if !snap_protos_ok(vm) {
+        return .Some(snap_bad_slot())
+    }
     if !snap_slots_ok(vm, vm.cells) {
         return .Some(snap_bad_slot())
     }
@@ -3918,6 +4155,10 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         if !snap_saved_ok(vm, vm.coroutines[ci].saved) {
             return .Some(snap_bad_slot())
         }
+        let cpid: i32 = vm.coroutines[ci].promise_id
+        if cpid >= 0i32 && !snap_obj_is_kind(vm, cpid.to_u32(), KIND_PROMISE) {
+            return .Some(snap_bad_slot())
+        }
         ci += 1u64
     }
     let jn: u64 = vm.jobs.len()
@@ -3932,16 +4173,20 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         if !snap_slot_ok(vm, vm.jobs[ji].then_fn) {
             return .Some(snap_bad_slot())
         }
-        if !snap_slot_ok(vm, vm.jobs[ji].reaction.on_fulfill) {
-            return .Some(snap_bad_slot())
-        }
-        if !snap_slot_ok(vm, vm.jobs[ji].reaction.on_reject) {
-            return .Some(snap_bad_slot())
+        if vm.jobs[ji].kind == JOB_REACTION {
+            if !snap_reaction_ok(vm, vm.jobs[ji].reaction) {
+                return .Some(snap_bad_slot())
+            }
+        } else if vm.jobs[ji].kind == JOB_THENABLE {
+            if !snap_obj_is_kind(vm, vm.jobs[ji].promise_id, KIND_PROMISE) {
+                return .Some(snap_bad_slot())
+            }
         }
         ji += 1u64
     }
     let n: u64 = vm.heap.objs.len()
     let oid: u64 = vm.heap.builtin_watermark.to_u64()
+    let running_gens: u64 = 0u64
     while oid < n {
         if vm.heap.objs[oid].alive {
             if !snap_obj_ref_ok(vm, vm.heap.objs[oid].proto) {
@@ -3955,10 +4200,21 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
             if !snap_obj_payload_ok(vm, kind, payload) {
                 return .Some(snap_bad_slot())
             }
+            if (kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR) && payload < vm.heap.generators.len() {
+                if vm.heap.generators[payload].state == GEN_EXECUTING {
+                    running_gens += 1u64
+                    if running_gens > 1u64 {
+                        return .Some(snap_bad_slot())
+                    }
+                }
+            }
         }
         oid += 1u64
     }
     if !snap_proto_acyclic(vm) {
+        return .Some(snap_bad_slot())
+    }
+    if !snap_bound_acyclic(vm) {
         return .Some(snap_bad_slot())
     }
     .None

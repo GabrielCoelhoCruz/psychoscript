@@ -142,6 +142,7 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
         std.sys.IoKind.NotEmpty => 39i64,
         std.sys.IoKind.TimedOut => 110i64,
         std.sys.IoKind.BrokenPipe => 32i64,
+        std.sys.IoKind.UnexpectedEof => 5i64,
         std.sys.IoKind.Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
     }
 }
@@ -189,12 +190,14 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
         std.NotFound { .. } => ".",
     }
     let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
-    let is_real_host: bool = (seed.0 != 0i32 || seed.1 != 0u64) && std.os.target_os() != 3u8
-    let is_windows: bool = std.os.target_os() == 2u8
     for attempt: u64 in 0..64u64 {
         let tmp: str = std.os.temp_name(dir, leaf, seed.0, std.u64.wrapping_add(seed.1, attempt))
         let opened: Result<std.os.Fd, std.sys.IoError> = try {
-            .Ok(std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?)
+            if mode >= 0i32 {
+                .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, (mode & 4095i32).to_u32())?)
+            } else {
+                .Ok(std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?)
+            }
         } catch {
             e => .Err(e),
         }
@@ -205,37 +208,13 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
                 }
             }
             .Ok(fd) => {
-                // On POSIX host filesystems, lock down `mode & 0o777` on the empty temp fd BEFORE
-                // writing a single byte so restricted files (e.g. 0o600/0o400) are never transiently
-                // readable with looser permissions, and defer setuid/setgid/sticky bits until after
-                // the write completes (matching Rust `psychoscript-std`).
-                let write_err: i64 = 0i64
-                if is_real_host && !is_windows && mode >= 0i32 {
-                    let pre_err: i64 = try {
-                        std.os.fchmod(fd.borrow().raw_fd(), (mode & 511i32).to_u32())?
-                        0i64
-                    } catch {
-                        std.os.Errno { code } => code.to_i64(),
-                    }
-                    if pre_err != 0i64 { write_err = pre_err }
-                }
-                if write_err == 0i64 {
-                    write_err = try {
-                        std.sys.Fs.write_all(fd, data)?
-                        0i64
-                    } catch {
-                        e => os_io_errno(e),
-                    }
-                }
-                if write_err == 0i64 && is_real_host && mode >= 0i32 {
-                    if is_windows || (mode & 3584i32) != 0i32 {
-                        write_err = try {
-                            std.os.fchmod(fd.borrow().raw_fd(), (mode & 4095i32).to_u32())?
-                            0i64
-                        } catch {
-                            std.os.Errno { code } => code.to_i64(),
-                        }
-                    }
+                // Creating the temp file via `open_mode_os` applies `mode` atomically on open
+                // (never transiently world-readable for 0o600/0o400, and needs only `std.sys.Fs`).
+                let write_err: i64 = try {
+                    std.sys.Fs.write_all(fd, data)?
+                    0i64
+                } catch {
+                    e => os_io_errno(e),
                 }
                 let close_err: i64 = try {
                     std.sys.Fs.close(move fd)?

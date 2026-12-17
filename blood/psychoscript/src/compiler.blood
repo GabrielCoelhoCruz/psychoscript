@@ -4792,11 +4792,12 @@ priv fn comp_arguments_local(mut c: Comp, mut strs: StrTable) {
     let cell: bool = comp_is_captured(c, key, nm)
     let slot: u32 = comp_declare(mut c, nm, COMP_LK_IMPLICIT, false, false, cell)
     let pi: u32 = c.fns[f].proto
+    let node_pos: u32 = c.prog.protos[pi].source_start
     c.prog.protos[pi].has_arguments = true
-    comp_emit(mut c, OP_ARGUMENTS, 0u32, 0u32, 0u32)
-    comp_emit(mut c, OP_SET_LOCAL, slot, 0u32, 0u32)
+    comp_emit(mut c, OP_ARGUMENTS, 0u32, 0u32, node_pos)
+    comp_emit(mut c, OP_SET_LOCAL, slot, 0u32, node_pos)
     if cell {
-        comp_emit(mut c, OP_NEW_CELL, slot, 0u32, 0u32)
+        comp_emit(mut c, OP_NEW_CELL, slot, 0u32, node_pos)
     }
 }
 
@@ -4918,6 +4919,8 @@ priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl
     c.prog.protos[pi].nparams = n
     if rest_pos != COMP_NONE {
         c.prog.protos[pi].rest_slot = rest_pos.to_i32()
+        let rpid: u32 = a.id_pool[ps + rest_pos]
+        c.prog.protos[pi].rest_pos = a.pats[rpid].pos
         c.fns[f].next_slot = n + 1u32
     } else {
         c.fns[f].next_slot = n

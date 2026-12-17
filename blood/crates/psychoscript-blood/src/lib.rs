@@ -79,6 +79,22 @@ pub fn trap_self_test(kind: u32) -> Result<(), String> {
 // Outcomes and diagnostics
 // ---------------------------------------------------------------------------
 
+/// What one object counts toward [`Limits::max_heap_bytes`] in the size model.
+pub const OBJECT_BYTES: u64 = 64;
+
+/// What one string counts toward [`Limits::max_heap_bytes`] in the size model.
+pub const STRING_BYTES: u64 = 16;
+
+/// What the embedder calls the settings behind [`Limits`]: a limit stop's message names the setting
+/// that raises it. Never saved in snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LimitNames {
+    pub max_objects: Option<&'static str>,
+    pub max_strings: Option<&'static str>,
+    pub max_heap_bytes: Option<&'static str>,
+    pub max_result_bytes: Option<&'static str>,
+}
+
 /// What a run may spend, as [`Runtime::limits`] takes it. `None` leaves a limit unset (the
 /// runtime's default), as the reference's `Limits` does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,8 +103,16 @@ pub struct Limits {
     pub timeout_ms: Option<u64>,
     /// The most bytes of logs and value JSON the outcome may carry.
     pub max_output_bytes: Option<usize>,
+    /// The most bytes of JSON the run's result may be, on its own.
+    pub max_result_bytes: Option<usize>,
     /// The most bytes the run's reachable heap may hold.
     pub max_heap_bytes: Option<u64>,
+    /// The most live objects the run may hold.
+    pub max_objects: Option<usize>,
+    /// The most live strings the run may hold.
+    pub max_strings: Option<usize>,
+    /// The most elements an array may hold.
+    pub max_array_length: Option<usize>,
     /// The deepest nesting a value may have where it crosses between the program and the host.
     pub max_value_depth: Option<usize>,
     /// The most bytes of source code a compile or an execute accepts (256 KiB by default).
@@ -97,6 +121,8 @@ pub struct Limits {
     pub slice_ms: Option<u64>,
     /// The most steps (loop back-edges, calls and jobs) the run may take.
     pub max_steps: Option<u64>,
+    /// Host-facing setting names for limit stop remedies.
+    pub names: LimitNames,
 }
 
 /// How a host call translates program functions that cross it.
@@ -565,28 +591,27 @@ impl Serialize for HostValue {
                 map.end()
             }
             HostValue::TypedBytes { elem_kind, bytes } => {
-                if *elem_kind == ffi::ELEM_ARRAY_BUFFER || *elem_kind == ffi::ELEM_DATA_VIEW {
-                    let mut seq = serializer.serialize_seq(Some(bytes.len()))?;
-                    for byte in bytes {
-                        seq.serialize_element(byte)?;
+                struct WireTyped<'a>(u32, &'a [u8]);
+                impl Serialize for WireTyped<'_> {
+                    fn serialize<S>(&self, s: S) -> Result<S::Ok, S::Error>
+                    where
+                        S: Serializer,
+                    {
+                        let mut pair = s.serialize_seq(Some(2))?;
+                        pair.serialize_element(&self.0)?;
+                        pair.serialize_element(self.1)?;
+                        pair.end()
                     }
-                    return seq.end();
                 }
-                let width = elem_width(*elem_kind).max(1);
-                let count = bytes.len() / width;
-                let mut map = serializer.serialize_map(Some(count))?;
-                for index in 0..count {
-                    let chunk = &bytes[index * width..(index + 1) * width];
-                    map.serialize_entry(
-                        &IndexKey(index),
-                        &JsonNumber(read_elem(*elem_kind, chunk)),
-                    )?;
-                }
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("__ps_typed", &WireTyped(*elem_kind, bytes))?;
                 map.end()
             }
         }
     }
 }
+
+
 
 /// A number as the JSON writes it: a non-finite one is `null`, as the program's own
 /// `JSON.stringify` writes it.
@@ -605,29 +630,25 @@ impl Serialize for JsonNumber {
     }
 }
 
-/// A typed array's index, as an object key: written without allocating a `String` per element.
-struct IndexKey(usize);
-
-impl std::fmt::Display for IndexKey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-impl Serialize for IndexKey {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(self)
-    }
-}
-
 /// The value an object's fields name: the typed-array marker when they are exactly that, else the
 /// object itself.
 fn typed_or_object(fields: Vec<(String, HostValue)>) -> HostValue {
     if fields.len() == 1 {
         let (key, value) = &fields[0];
+        if key == "__ps_typed"
+            && let HostValue::Array(pair) = value
+            && pair.len() == 2
+            && let Some(elem_kind) = elem_kind_of_value(&pair[0])
+            && let HostValue::Array(raw) = &pair[1]
+        {
+            let mut bytes = Vec::with_capacity(raw.len());
+            for item in raw {
+                if let HostValue::Number(n) = item {
+                    bytes.push((*n as u64 & 0xff) as u8);
+                }
+            }
+            return HostValue::TypedBytes { elem_kind, bytes };
+        }
         if (key == "$typed" || key == "typed")
             && let Some((elem_kind, bytes)) = typed_marker_value(value)
         {
@@ -1328,15 +1349,55 @@ impl Runtime {
                 limits.slice_ms.unwrap_or(0),
             )
         };
-        let accepted = abi_result(code as i64);
-        if accepted.is_ok() {
-            // The Blood VM enforces `timeout_ms` on its own; an async host body runs outside it, so
-            // the same deadline bounds `block_on_with_timeout`.
-            self.handle
-                .timeout_ms
-                .store(limits.timeout_ms.unwrap_or(0), Ordering::Relaxed);
+        abi_result(code as i64)?;
+        let mut ext_flags = 0u32;
+        if limits.max_objects.is_some() {
+            ext_flags |= ffi::EXT_LIMIT_MAX_OBJECTS;
         }
-        accepted
+        if limits.max_strings.is_some() {
+            ext_flags |= ffi::EXT_LIMIT_MAX_STRINGS;
+        }
+        if limits.max_result_bytes.is_some() {
+            ext_flags |= ffi::EXT_LIMIT_MAX_RESULT_BYTES;
+        }
+        if limits.max_array_length.is_some() {
+            ext_flags |= ffi::EXT_LIMIT_MAX_ARRAY_LENGTH;
+        }
+        let ext_code = unsafe {
+            ffi::ps_runtime_set_limits_ext(
+                self.raw(),
+                ext_flags,
+                limits.max_objects.map(|n| n as u64).unwrap_or(0),
+                limits.max_strings.map(|n| n as u64).unwrap_or(0),
+                limits.max_result_bytes.map(|n| n as u64).unwrap_or(0),
+                limits.max_array_length.map(|n| n as u64).unwrap_or(0),
+            )
+        };
+        abi_result(ext_code as i64)?;
+        let mo = limits.names.max_objects.unwrap_or("").as_bytes();
+        let ms = limits.names.max_strings.unwrap_or("").as_bytes();
+        let mh = limits.names.max_heap_bytes.unwrap_or("").as_bytes();
+        let mr = limits.names.max_result_bytes.unwrap_or("").as_bytes();
+        let names_code = unsafe {
+            ffi::ps_runtime_set_limit_names(
+                self.raw(),
+                mo.as_ptr(),
+                mo.len(),
+                ms.as_ptr(),
+                ms.len(),
+                mh.as_ptr(),
+                mh.len(),
+                mr.as_ptr(),
+                mr.len(),
+            )
+        };
+        abi_result(names_code as i64)?;
+        // The Blood VM enforces `timeout_ms` on its own; an async host body runs outside it, so
+        // the same deadline bounds `block_on_with_timeout`.
+        self.handle
+            .timeout_ms
+            .store(limits.timeout_ms.unwrap_or(0), Ordering::Relaxed);
+        Ok(())
     }
 
     /// Sets how host calls translate program functions and promises.
