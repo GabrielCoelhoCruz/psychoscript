@@ -46,6 +46,13 @@ pub(crate) const NATIVE_FUEL: i32 = 50;
 const PROTO_HINT_BIT: u32 = 0x8000_0000;
 const HINT_MASK: u32 = 0x7fff_ffff;
 
+/// Internal `ProtoMeta::callees` markers for tagged templates whose tag is a template literal or another
+/// tagged template. They start with `` ` ``, which can never start a JavaScript callee name.
+pub(crate) const TEMPLATE_TAG_CALLEE: &str = "`";
+pub(crate) const TAGGED_TEMPLATE_TAG_CALLEE: &str = "``";
+const TEMPLATE_TAG_ERROR: &str = r"A template literal is not a function (an unescaped backtick closed the template; write \` for a literal backtick).";
+const TAGGED_TEMPLATE_TAG_ERROR: &str = r"The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \` for a literal backtick).";
+
 enum ElemOffRead {
     Value(Value),
     Getter(Value, Value),
@@ -2139,6 +2146,36 @@ impl Vm {
         Ok((it, next))
     }
 
+    /// `open_record` for a labeled source whose `[Symbol.iterator]` getter gets the source's labels on `this`.
+    #[cfg(feature = "labels")]
+    pub(crate) fn open_record_labeled(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        set: u32,
+    ) -> Result<(Value, Value), Value> {
+        let it = self.get_iterator_in_labeled(v, ctx, set)?;
+        let cost = self.open_fuel(v, ctx);
+        self.spend(cost);
+        let next = self.record_next_of(v, &it)?;
+        Ok((it, next))
+    }
+
+    /// `open_record` with an iterator method already read from `v` (with a labeled receiver when needed).
+    #[cfg(feature = "labels")]
+    pub(crate) fn open_record_with_method(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        method: &Value,
+    ) -> Result<(Value, Value), Value> {
+        let it = self.open_with(method, v)?;
+        let cost = self.open_fuel(v, ctx);
+        self.spend(cost);
+        let next = self.record_next_of(v, &it)?;
+        Ok((it, next))
+    }
+
     /// Starts a native `JSON.stringify` walk that stamps the objects it visits, unless one runs already: its stamp.
     pub(crate) fn start_json_walk(&mut self) -> Option<u32> {
         if self.json_walk != 0 {
@@ -2192,8 +2229,8 @@ impl Vm {
     /// returned has its `next` read and called each step, as bytecode calls it.
     /// `record_next_of` once the caller read the iterator's `next` as `read`: a getter is not called again.
     pub(crate) fn record_next_read(&mut self, source: &Value, it: &Value, read: Value) -> Res {
-        let reads = match it {
-            Value::Obj(id) => match self.heap[*id as usize].kind {
+        let reads = match self.obj_through(*it) {
+            Some(id) => match self.heap[id as usize].kind {
                 Kind::ArrayIter { .. }
                 | Kind::MapIter { .. }
                 | Kind::StrIter { .. }
@@ -2202,7 +2239,7 @@ impl Vm {
                 Kind::ListIter { .. } | Kind::Generator(_) | Kind::AsyncFromSync { .. } => false,
                 _ => true,
             },
-            _ => false,
+            None => false,
         };
         if reads {
             Ok(read)
@@ -2211,15 +2248,33 @@ impl Vm {
         }
     }
 
+    /// `record_next` for a possibly labeled iterator: a labeled custom iterator's `next` is read through its
+    /// labels.
+    #[inline]
+    pub fn record_next_any(&mut self, it: &Value) -> Res {
+        #[cfg(feature = "labels")]
+        if it.is_lbl() {
+            return self.record_next_labeled(it);
+        }
+        self.record_next(it)
+    }
+
     pub(crate) fn record_next_of(&mut self, source: &Value, it: &Value) -> Res {
-        if let (Some((opened, next)), Value::Obj(id)) = (self.opened_next.take(), it)
-            && opened == *id
+        let opened = self.opened_next.take();
+        let obj = match it {
+            Value::Obj(id) => Some(*id),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => return self.record_next_of_labeled(source, it, opened),
+            _ => None,
+        };
+        if let (Some((oid, next)), Some(id)) = (opened, obj)
+            && oid == id
         {
             return self.record_next_read(source, it, next);
         }
-        if let Value::Obj(id) = it
+        if let Some(id) = obj
             && matches!(
-                self.heap[*id as usize].kind,
+                self.heap[id as usize].kind,
                 Kind::ArrayIter { .. }
                     | Kind::MapIter { .. }
                     | Kind::StrIter { .. }
@@ -2231,6 +2286,37 @@ impl Vm {
             return self.get_calling_value(it, nk);
         }
         self.record_next(it)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn record_next_of_labeled(
+        &mut self,
+        source: &Value,
+        it: &Value,
+        opened: Option<(crate::value::Id, Value)>,
+    ) -> Res {
+        let obj = self.obj_through(*it);
+        if let (Some((oid, next)), Some(id)) = (opened, obj)
+            && oid == id
+        {
+            return self.record_next_read(source, it, next);
+        }
+        if let Some(id) = obj
+            && matches!(
+                self.heap[id as usize].kind,
+                Kind::ArrayIter { .. }
+                    | Kind::MapIter { .. }
+                    | Kind::StrIter { .. }
+                    | Kind::ExoticIter { .. }
+            )
+            && !self.walks(source)
+        {
+            let nk = self.names.next;
+            return self.calling_member(it, nk);
+        }
+        self.record_next_any(it)
     }
 
     /// What closing `it` early costs the reference: the call of a generator's or custom iterator's native `return`.
@@ -3485,7 +3571,12 @@ impl Vm {
                 self.stack.truncate(fpos);
                 let message = format!("{} is not a function.", self.atoms.text(ns.name));
                 let e = self.type_error(&message);
-                Err(self.at_site(e, crate::bytecode::Site::Object))
+                let e = if self.raw_call_site().is_some_and(|s| s.starts_with('`')) {
+                    e
+                } else {
+                    self.at_site(e, crate::bytecode::Site::Object)
+                };
+                Err(e)
             }
             Kind::Namespace(_) => {
                 let callee = self.stack[fpos].get();
@@ -3524,14 +3615,20 @@ impl Vm {
         self.call_site().unwrap_or("The called value").to_owned()
     }
 
-    /// The name of the callee of the call or `new` the running code is in, natives included, when it has one. A
-    /// native frame makes its calls for the bytecode below it, as a built-in that called from Rust did.
-    pub(crate) fn call_site(&self) -> Option<&str> {
+    /// The raw `callees` entry of the innermost non-native call or `new` instruction, including internal
+    /// template-tag markers (which start with `` ` ``, never a JS identifier).
+    fn raw_call_site(&self) -> Option<&str> {
         self.frames
             .iter()
             .rev()
             .find(|f| !matches!(f.kind, FrameKind::Native(..)))
             .and_then(|f| f.func.callee(f.pc.wrapping_sub(1)))
+    }
+
+    /// The name of the callee of the call or `new` the running code is in, natives included, when it has one. A
+    /// native frame makes its calls for the bytecode below it, as a built-in that called from Rust did.
+    pub(crate) fn call_site(&self) -> Option<&str> {
+        self.raw_call_site().filter(|s| !s.starts_with('`'))
     }
 
     /// The source offset of that call, where an error about what it returns points.
@@ -3588,8 +3685,14 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn not_a_function(&mut self) -> Value {
-        let name = self.callee_name();
-        let e = self.type_error(&format!("{name} is not a function."));
+        let e = match self.raw_call_site() {
+            Some(TEMPLATE_TAG_CALLEE) => self.type_error(TEMPLATE_TAG_ERROR),
+            Some(TAGGED_TEMPLATE_TAG_CALLEE) => self.type_error(TAGGED_TEMPLATE_TAG_ERROR),
+            name => {
+                let name = name.unwrap_or("The called value");
+                self.type_error(&format!("{name} is not a function."))
+            }
+        };
         self.at_site(e, crate::bytecode::Site::Object)
     }
 
@@ -7985,7 +8088,7 @@ impl Vm {
                         if std::mem::take(&mut self.entered) {
                             continue 'outer;
                         }
-                        let next = tri!(self.record_next(&it));
+                        let next = tri!(self.record_next_any(&it));
                         self.stack[base + slot as usize] = Slot::pack(it);
                         self.stack[base + slot as usize + 1] = Slot::pack(next);
                     }
@@ -8004,7 +8107,12 @@ impl Vm {
                     Op::CheckObject => {
                         let v = self.top();
                         if !matches!(v, Value::Obj(_)) {
-                            throw!(self.type_error("Iterator return() result must be an object."));
+                            let seen = lbl!(v.is_lbl() => { self.obj_through(v).is_some() } else { false });
+                            if !seen {
+                                throw!(
+                                    self.type_error("Iterator return() result must be an object.")
+                                );
+                            }
                         }
                     }
                     Op::IterStep(slot) => {
