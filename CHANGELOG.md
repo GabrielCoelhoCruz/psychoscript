@@ -6,8 +6,15 @@
   redeclares that name with `let`, `const` or `class`, as it does when nothing is unloaded. Before, it loaded against
   the new binding, so `let a = 1; const f = () => ++a`, an unload, then `let a = 10` gave `[f(), a]` as `[11, 11]`
   instead of `[2, 10]`. A cell that replaces a binding now also loads the unloaded groups that refer to it, and a
-  session snapshot records which names each unloaded group refers to. Snapshot format 6: saved runs, sessions and
+  session snapshot records which names each unloaded group refers to. Snapshot format 7: saved runs, sessions and
   unloaded groups from earlier builds don't restore.
+
+- TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
+  `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
+  `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
+  directions (preserving `name`, `message`, and `code`), and snapshots preserve abort controllers, listeners,
+  composite links, timeout deadlines, and linked `AbortSignal`s inside in-flight `HostCall` arguments (bumping the
+  TypeScript snapshot `FORMAT` from 5 to 6).
 
 - Calling a template literal or another tagged template as a template tag (for example ``` `a ``b`` c` ``` or
   ``` String.raw`a ``b`` c` ```, usually caused by an unescaped backtick inside a template literal) now raises the same
